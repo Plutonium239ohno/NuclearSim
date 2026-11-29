@@ -5,6 +5,7 @@
 mod controls;
 mod draw;
 mod select;
+mod edit;
 mod panel;
 mod tabs;
 use sim_core::gui;
@@ -66,6 +67,8 @@ pub enum Tool {
     Detector,
     Field,
     Select,
+    Heater,
+    Converter,
 }
 
 const TOOL_KEYS: [(KeyCode, Tool); 9] = [
@@ -82,7 +85,7 @@ const TOOL_KEYS: [(KeyCode, Tool); 9] = [
 
 /// Tools laid out by dragging a rectangle.
 fn rect_tool(t: Tool) -> bool {
-    matches!(t, Tool::Fill | Tool::Drain | Tool::Pump | Tool::Rod | Tool::Detector | Tool::Field)
+    matches!(t, Tool::Fill | Tool::Drain | Tool::Pump | Tool::Rod | Tool::Detector | Tool::Field | Tool::Heater | Tool::Converter)
 }
 
 /// Where a rectangle-tool drag ends: on the grid; with Ctrl a square (a
@@ -181,6 +184,21 @@ pub struct Game {
     pub field_e: f32,
     pub field_dir: usize,
     pub field_b: f32,
+    /// Its shape, a ring's hole, B at the rim (×(1 + gradient)) and the
+    /// pull towards its centre (px/s² on a proton at the rim).
+    pub field_shape: sim_core::field::FieldShape,
+    pub field_hole: f32,
+    pub field_gradient: f32,
+    pub field_radial: f32,
+    /// Next heater: target ion temperature (keV) and rate (1/s).
+    pub heater_kev: f32,
+    pub heater_rate: f32,
+    /// Next direct converter: efficiency, and whether it collects what it
+    /// has slowed.
+    pub conv_eff: f32,
+    pub conv_collect: bool,
+    /// The part being edited in place (Inspect tool), and its popup.
+    pub edit: edit::EditState,
     /// Inspector: the nucleus (tag) being looked at, its last (Z, N).
     pub selected: Option<u32>,
     pub sel_last: Option<(u32, u32)>,
@@ -261,7 +279,7 @@ fn part_info(sim: &Sim, p: Vec2, pick: f32) -> Option<Vec<String>> {
         if sp.pulse_period > 0.0 {
             l.push(format!("pulsed: {:.2} s every {:.1} s", sp.pulse_len, sp.pulse_period));
         }
-        l.push("Adjust it on the Controls tab.".into());
+        l.push("Adjust it on the Controls tab, or click it with Inspect (I).".into());
         return Some(l);
     }
     for (k, d) in re.detectors.iter().enumerate() {
@@ -282,8 +300,22 @@ fn part_info(sim: &Sim, p: Vec2, pick: f32) -> Option<Vec<String>> {
             return Some(l);
         }
     }
-    if let Some((fk, f)) = re.fields.iter().enumerate().find(|(_, f)| f.rect.contains(p)) {
-        return Some(vec![format!("F{}  field region", fk + 1), f.describe(), "Adjust it on the Controls tab.".into()]);
+    if let Some((k, h)) = re.heaters.iter().enumerate().find(|(_, h)| h.rect.contains(p)) {
+        return Some(vec![
+            format!("H{}  plasma heater{}", k + 1, if h.on { "" } else { " (off)" }),
+            format!("heats ions towards {:.1} keV at {:.2}/s", h.target_kev, h.rate),
+            format!("putting in {}", sim_core::control::watts(h.power_w)),
+        ]);
+    }
+    if let Some((k, c)) = re.converters.iter().enumerate().find(|(_, c)| c.rect.contains(p)) {
+        return Some(vec![
+            format!("C{}  direct energy converter", k + 1),
+            format!("{:.0} % efficient{}", c.efficiency * 100.0, if c.collect { ", collects what it slows" } else { "" }),
+            format!("making {}", sim_core::control::watts(c.power_w)),
+        ]);
+    }
+    if let Some((fk, f)) = re.fields.iter().enumerate().find(|(_, f)| f.contains(p)) {
+        return Some(vec![format!("F{}  {} field region", fk + 1, f.shape.name().to_lowercase()), f.describe(), "Adjust it on the Controls tab, or click it with Inspect (I).".into()]);
     }
     if re.sources.iter().any(|s| s.distance(p) < pick + 4.0) {
         return Some(vec!["Am-Be neutron source".into(), format!("{:.2} neutrons/s, 1-8 MeV", re.source_rate)]);
@@ -297,6 +329,17 @@ fn part_info(sim: &Sim, p: Vec2, pick: f32) -> Option<Vec<String>> {
             WallKind::Filter => {
                 l.push(w.filter_text());
                 l.push("insulating; reflects what it stops".into());
+            }
+            WallKind::Cell => {
+                l.push(format!("band gap {:.2} eV: light shorter than {:.0} nm makes electricity", w.ev, sim_core::photon::HC_EV_NM / w.ev as f64));
+                l.push("absorbs electrons, positrons and light ions (betavoltaic)".into());
+            }
+            WallKind::Scintillator => {
+                l.push(format!("turns gamma rays and fast particles into {}", sim_core::photon::describe(w.ev as f64 * 1e-6)));
+            }
+            WallKind::Generator => {
+                l.push(format!("{} heat engine, hot side at {}", w.engine.name(), format_kelvin(kelvin_of(&sim.cfg, w.theta))));
+                l.push(format!("electricity so far: {}", sim_core::nuclear::format_energy(sim.reactor.power.turbine + sim.reactor.power.thermo)));
             }
             _ => {
                 l.push(format!("temperature {}", format_kelvin(kelvin_of(&sim.cfg, w.theta))));
@@ -432,6 +475,15 @@ async fn main() {
         field_e: 0.0,
         field_dir: 0,
         field_b: 2.0,
+        field_shape: sim_core::field::FieldShape::Rect,
+        field_hole: 0.5,
+        field_gradient: 0.0,
+        field_radial: 0.0,
+        heater_kev: 15.0,
+        heater_rate: 2.0,
+        conv_eff: 0.7,
+        conv_collect: true,
+        edit: edit::EditState::default(),
         selected: None,
         sel_last: None,
         follow: false,
@@ -536,6 +588,7 @@ async fn main() {
             sim.reactor.spawners.push(b);
         }
         Ok("detector") => g.tool = Tool::Detector,
+        Ok("library") => g.tool = Tool::Select,
         Ok("select") => {
             // Select the left half, turn it a quarter, and paste a mirrored
             // copy of it to the right (screenshots).
@@ -605,6 +658,18 @@ async fn main() {
         zoom.state = ZoomState::Locked;
         zoom.center = vec2(screen_width() * 0.5, screen_height() * 0.5);
     }
+    // PARTICLE_SIM_EDIT=heater|field|wall|spawner|converter: open the
+    // in-place editor on the first one (screenshots).
+    if let Ok(what) = std::env::var("PARTICLE_SIM_EDIT") {
+        g.tool = Tool::Inspect;
+        g.edit.part = match what.as_str() {
+            "heater" => Some(edit::Part::Heater(0)),
+            "field" => Some(edit::Part::Field(0)),
+            "converter" => Some(edit::Part::Converter(0)),
+            "spawner" => Some(edit::Part::Spawner(0)),
+            _ => Some(edit::Part::Wall(0)),
+        };
+    }
     // PARTICLE_SIM_MOUSE=x,y pins the mouse (screenshots of previews).
     let mouse_override: Option<Vec2> = std::env::var("PARTICLE_SIM_MOUSE").ok().and_then(|s| {
         let (x, y) = s.split_once(',')?;
@@ -627,7 +692,7 @@ async fn main() {
 
         // ---- Zoom & mouse mapping ----
         ui.begin();
-        let over_ui = panel::area(&g).contains(screen_mouse) || ui.dragging();
+        let over_ui = panel::area(&g).contains(screen_mouse) || g.edit.popup.is_some_and(|r| r.contains(screen_mouse)) || ui.dragging();
         let wheel = mouse_wheel().1;
         let mut click_used = false;
         if zoom.state == ZoomState::Aiming {
@@ -737,6 +802,8 @@ async fn main() {
                     re.drains.retain(|d| !near_rect(d.rect));
                     re.pumps.retain(|p| !near_rect(p.rect));
                     re.fields.retain(|f| !near_rect(f.rect));
+                    re.heaters.retain(|h| !near_rect(h.rect));
+                    re.converters.retain(|c| !near_rect(c.rect));
                     re.detectors.retain(|d| match d.shape {
                         sim_core::detector::DetShape::Box(b) => !near_rect(b),
                         sim_core::detector::DetShape::Line(a, b) => {
@@ -765,7 +832,7 @@ async fn main() {
                     }
                 }
             }
-            Tool::Fill | Tool::Drain | Tool::Pump | Tool::Rod | Tool::Detector | Tool::Field => {
+            Tool::Fill | Tool::Drain | Tool::Pump | Tool::Rod | Tool::Detector | Tool::Field | Tool::Heater | Tool::Converter => {
                 if lmb_pressed {
                     rect_start = Some(g.snap.point(mouse));
                 }
@@ -813,7 +880,24 @@ async fn main() {
                             }
                             Tool::Field if r.w > 4.0 && r.h > 4.0 => {
                                 let dir = [vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(-1.0, 0.0), vec2(0.0, -1.0)][g.field_dir.min(3)];
-                                sim.reactor.fields.push(sim_core::field::Field::new(r, dir * g.field_e, g.field_b));
+                                let mut f = sim_core::field::Field::new(r, dir * g.field_e, g.field_b);
+                                f.shape = g.field_shape;
+                                f.hole = g.field_hole;
+                                f.gradient = g.field_gradient;
+                                f.radial = g.field_radial;
+                                sim.reactor.fields.push(f);
+                            }
+                            Tool::Heater if r.w > 4.0 && r.h > 4.0 => {
+                                let mut h = sim_core::power::Heater::new(r);
+                                h.target_kev = g.heater_kev;
+                                h.rate = g.heater_rate;
+                                sim.reactor.heaters.push(h);
+                            }
+                            Tool::Converter if r.w > 4.0 && r.h > 4.0 => {
+                                let mut c = sim_core::power::Converter::new(r);
+                                c.efficiency = g.conv_eff;
+                                c.collect = g.conv_collect;
+                                sim.reactor.converters.push(c);
                             }
                             Tool::Rod if r.h > 10.0 => {
                                 let re = &mut sim.reactor;
@@ -909,7 +993,9 @@ async fn main() {
                 select::mouse(&mut sim, &mut g, mouse, lmb_pressed, released, shift);
             }
             Tool::Inspect => {
-                if lmb_pressed {
+                // A part being edited takes the drag (resize, move).
+                let used = edit::mouse(&mut sim, &mut g, mouse, lmb_pressed, lmb_down, world_scale);
+                if lmb_pressed && !used {
                     let pick = 10.0 / world_scale;
                     let best = (0..sim.len())
                         .filter(|&i| sim.is_nuclear(i) && sim.pos[i].distance(mouse) < pick + sim.types[sim.kind[i] as usize].radius)
@@ -918,6 +1004,11 @@ async fn main() {
                     g.sel_last = best.map(|i| nucleus_of(&sim, i)).map(|(z, n, _)| (z, n));
                     if g.selected.is_some() {
                         ps.tab = panel::Tab::Measure;
+                        g.edit.close();
+                    } else {
+                        // No nucleus there: a part to edit?
+                        g.edit.close();
+                        g.edit.part = edit::pick(&sim, mouse, 2.0 / world_scale);
                     }
                 }
             }
@@ -1007,6 +1098,7 @@ async fn main() {
         // inside the zoom window. `px` = world units per screen pixel there.
         let world_marks = |px: f32, left: f32| {
             draw::draw_grid(&g.snap, sim.width, sim.height, left, px);
+            edit::draw(&sim, &g, px);
             if g.tool == Tool::Select {
                 select::draw(&sim, &g, mouse, px);
             }
@@ -1159,10 +1251,21 @@ async fn main() {
                     let e = energy_of(&sim.cfg, v.length(), (z + n) as f32);
                     l.push(format!("moving {:.0} px/s = {}", v.length(), format_energy(e)));
                     l
+                } else if k == ids::PHOTON {
+                    let ph = sim.nuclear.photons.get(&sim.tag[i]).copied().unwrap_or(sim_core::photon::Photon::new(sim_core::photon::DEFAULT_E as f64, 1.0));
+                    let mut l = vec![format!("Photon: {}", sim_core::photon::describe(ph.e as f64))];
+                    if ph.w > 1.5 {
+                        l.push(format!("a packet of {:.3e} photons, {} in all", ph.w, format_energy(ph.total())));
+                    }
+                    l
                 } else {
                     let t = &sim.types[k as usize];
                     let v = sim.vel[i].length();
-                    vec![t.name.clone(), format!("speed {:.0} px/s ({:.2} c)", v, v / sim.cfg.light_speed)]
+                    let mut l = vec![t.name.clone(), format!("speed {:.0} px/s ({:.2} c)", v, v / sim.cfg.light_speed)];
+                    if k == ids::ELECTRON || k == ids::POSITRON {
+                        l.push(format!("kinetic energy {}", format_energy(sim_core::power::lepton_energy(&sim.cfg, v))));
+                    }
+                    l
                 };
                 ui.draw_tooltip(&lines);
             } else if let Some(lines) = part_info(&sim, mouse, pick) {
@@ -1174,6 +1277,10 @@ async fn main() {
 
         // ---- Panel ----
         let act = panel::draw(&mut ui, &mut sim, &mut g, &mut ps, &mut saved);
+        if g.tool != Tool::Inspect {
+            g.edit.close();
+        }
+        edit::popup(&mut ui, &mut sim, &mut g, &mut ps);
         if let Some(t) = ui.tooltip.take() {
             ui.draw_tooltip(&t);
         }
@@ -1219,6 +1326,9 @@ async fn main() {
             }
             if is_key_pressed(KeyCode::F) { g.tool = Tool::Force; }
             if is_key_pressed(KeyCode::I) { g.tool = Tool::Inspect; }
+            if is_key_pressed(KeyCode::H) && !ctrl && !sel_used && g.tool != Tool::Select && g.sel.floating.is_none() {
+                g.tool = Tool::Heater;
+            }
             if is_key_pressed(KeyCode::G) {
                 g.snap.grid_on = !g.snap.grid_on;
                 g.say(if g.snap.grid_on { format!("Grid snap on ({:.0} px)", g.snap.grid) } else { "Grid snap off".to_string() });
@@ -1242,7 +1352,13 @@ async fn main() {
                 zoom.toggle();
             }
             if is_key_pressed(KeyCode::Escape) && !sel_used {
-                if poly.is_empty() { zoom.state = ZoomState::Off; } else { poly.clear(); }
+                if g.edit.part.is_some() {
+                    g.edit.close();
+                } else if poly.is_empty() {
+                    zoom.state = ZoomState::Off;
+                } else {
+                    poly.clear();
+                }
             }
             // Rod bank: arrows drive the rods in 5% steps, X scrams.
             let re = &mut sim.reactor;

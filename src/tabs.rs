@@ -166,6 +166,7 @@ pub fn inventory_section(ui: &mut Gui, sim: &Sim) {
 
 pub fn measure_tab(ui: &mut Gui, sim: &mut Sim, g: &mut Game) {
     inspector(ui, sim, g);
+    plasma_section(ui, sim);
     detectors(ui, sim, g);
 }
 
@@ -528,5 +529,225 @@ pub fn isotopes_tab(ui: &mut Gui, sim: &Sim, g: &mut Game, ps: &mut PanelState) 
         ui.heading("Present now");
         let names: Vec<String> = census.iter().take(18).map(|((z, n), c)| format!("{} {c}", nuclide_name(*z, *n))).collect();
         ui.note(&names.join("   "));
+    }
+}
+
+// ------------------------------------------------------------------ power
+
+/// Mean of the last 2 s of samples.
+fn recent(sim: &Sim, f: impl Fn(&sim_core::reactor::Sample) -> f64) -> f64 {
+    let s = &sim.reactor.samples;
+    let k = s.len().min(8);
+    if k == 0 { 0.0 } else { s.iter().rev().take(k).map(f).sum::<f64>() / k as f64 }
+}
+
+/// Does the scene make (or try to make) electricity?
+pub fn has_plant(sim: &Sim) -> bool {
+    use sim_core::walls::WallKind;
+    let re = &sim.reactor;
+    !re.heaters.is_empty() || !re.converters.is_empty() || sim.walls.segs.iter().any(|w| matches!(w.kind, WallKind::Generator | WallKind::Cell | WallKind::Scintillator)) || re.power.electric() > 0.0
+}
+
+/// Electricity, heating and the plasma gain (Reactions tab).
+pub fn power_section(ui: &mut Gui, sim: &Sim) {
+    use sim_core::control::watts;
+    use sim_core::power::{BEAM_EFFICIENCY, HEATER_EFFICIENCY};
+    if !has_plant(sim) {
+        return;
+    }
+    ui.heading("Power plant");
+    let fusion = recent(sim, |s| s.fusion_w);
+    let heat = recent(sim, |s| s.heater_w);
+    let beam = recent(sim, |s| s.beam_w);
+    let elec = recent(sim, |s| s.electric_w());
+    let net = elec - heat / HEATER_EFFICIENCY - beam / BEAM_EFFICIENCY;
+    // Headline: net electricity and Q.
+    let r = ui.alloc(58.0);
+    draw_rectangle(r.x, r.y, r.w, r.h - 6.0, col::TRACK);
+    draw_rectangle_lines(r.x, r.y, r.w, r.h - 6.0, 1.0, col::EDGE);
+    let t = format!("NET ELECTRIC {}{}", if net >= 0.0 { "+" } else { "−" }, watts(net.abs()));
+    ui.text(&t, r.x + 10.0, r.y + 6.0, 17.0, if net > 0.0 { col::GOOD } else { col::WARN });
+    let q = if heat + beam > 0.0 { format!("Q {:.2}", fusion / (heat + beam)) } else if fusion > 0.0 { "Q ∞ (ignited)".into() } else { "Q —".into() };
+    let qw = ui.text_width(&q, 17.0);
+    let q_col = if heat + beam > 0.0 && fusion >= heat + beam { col::GOOD } else { col::TEXT };
+    ui.text(&q, r.x + r.w - qw - 10.0, r.y + 6.0, 17.0, q_col);
+    let sub = format!("made {}   drawn by heating and beams {}", watts(elec), watts(heat / HEATER_EFFICIENCY + beam / BEAM_EFFICIENCY));
+    let (sub, _) = ui.fit(&sub, r.w - 20.0, 13.0);
+    ui.text(&sub, r.x + 10.0, r.y + 30.0, 13.0, col::DIM);
+    ui.tip_if_hover(r, vec![
+        "Net electric: electricity made minus what the heaters and beams draw from the grid".into(),
+        format!("(heaters and accelerators are ~{:.0} % efficient from the plug).", HEATER_EFFICIENCY * 100.0),
+        "Q (plasma gain): fusion power ÷ heating and beam power put in. Q = 1 is scientific break-even;".into(),
+        "a power plant needs Q ≳ 10 to make net electricity after conversion losses.".into(),
+        "Last 2 s, per second of sim time.".into(),
+    ]);
+    let rows: [(&str, f64, Color); 9] = [
+        ("Fusion power", fusion, col::GOOD),
+        ("Heating into the plasma", heat, col::WARN),
+        ("Beam power", beam, col::WARN),
+        ("Steam turbines", recent(sim, |s| s.turbine_w), col::ACCENT),
+        ("Thermoelectric", recent(sim, |s| s.thermo_w), col::ACCENT),
+        ("Direct conversion", recent(sim, |s| s.direct_w), col::ACCENT),
+        ("Photovoltaic", recent(sim, |s| s.pv_w), col::ACCENT),
+        ("Betavoltaic", recent(sim, |s| s.betavoltaic_w), col::ACCENT),
+        ("Photons lost out of the world", recent(sim, |s| s.escaped_w), col::DIM),
+    ];
+    for (name, w, c) in rows {
+        if w > 0.0 {
+            ui.kv(name, &watts(w), c);
+        }
+    }
+    let l = &sim.reactor.power;
+    if l.electric() > 0.0 || l.waste > 0.0 {
+        let eff = l.electric() / (l.electric() + l.waste).max(1e-30);
+        ui.note(&format!("Converters so far: {:.0} % of what they took became electricity (the rest is waste heat).", eff * 100.0));
+    }
+    if l.collected > 0 {
+        ui.note(&format!("{} ions collected by direct converters.", l.collected));
+    }
+}
+
+/// The plasma's vital signs (Measure tab).
+pub fn plasma_section(ui: &mut Gui, sim: &Sim) {
+    let re = &sim.reactor;
+    if re.fields.is_empty() && re.heaters.is_empty() {
+        return;
+    }
+    let p = sim_core::power::plasma(sim);
+    ui.heading("Plasma (in the fields and heaters)");
+    if p.ions == 0 {
+        ui.note("No ions inside yet. Feed fuel in with a spawner (D, T, He-3, B-11...).");
+        return;
+    }
+    ui.kv("Ions", &p.ions.to_string(), col::TEXT);
+    let best = p.fuel_name();
+    let tc = match best {
+        Some((_, b)) if p.t_kev > 0.5 * b && p.t_kev < 3.0 * b => col::GOOD,
+        _ => col::WARN,
+    };
+    ui.kv("Ion temperature", &format!("{:.2} keV  ({})", p.t_kev, sim_core::thermal::format_kelvin(p.t_kev * 1.16e7)), tc);
+    if let Some((name, b)) = best {
+        // Where the temperature sits against the fuel's best (log scale, 1-1000 keV).
+        let r = ui.alloc(18.0);
+        let x = |kev: f64| r.x + r.w * ((kev.max(0.1).log10() + 1.0) / 4.0).clamp(0.0, 1.0) as f32;
+        draw_rectangle(r.x, r.y + 5.0, r.w, 6.0, col::TRACK);
+        draw_rectangle(x(b * 0.5), r.y + 5.0, x(b * 3.0) - x(b * 0.5), 6.0, Color::new(0.3, 0.8, 0.45, 0.5));
+        draw_line(x(p.t_kev), r.y, x(p.t_kev), r.y + 16.0, 2.0, col::TEXT);
+        ui.note(&format!("{name} burns best around {b:.0} keV (green band). The bar runs 0.1 to 1000 keV."));
+    }
+    ui.kv("Density", &format!("{:.2} ions per 1000 px²", p.density), col::DIM);
+    ui.kv("Thermal energy held", &sim_core::nuclear::format_energy(p.energy), col::DIM);
+    let input = recent(sim, |s| s.heater_w + s.beam_w);
+    let charged_share = match best.map(|b| b.0) {
+        Some("D-T") => 0.2,
+        Some("D-D") => 0.66,
+        _ => 1.0,
+    };
+    let self_heat = recent(sim, |s| s.fusion_w) * charged_share;
+    let losses = input + self_heat;
+    if losses > 0.0 {
+        let tau = p.energy * sim_core::reactor::JOULES_PER_MEV / losses;
+        ui.kv("Energy confinement time", &format!("{tau:.2} s"), col::TEXT);
+        ui.kv("Self-heating ÷ losses", &format!("{:.0} %", self_heat / losses * 100.0), if self_heat >= input { col::GOOD } else { col::DIM });
+        ui.note("Confinement time: the heat held ÷ the power that keeps it hot (steady state). Ignition is when the charged fusion products alone keep the plasma hot (self-heating ≥ heating put in).");
+    }
+}
+
+// -------------------------------------------------------------- checklist
+
+/// Plain-words warnings about the design: what's missing for it to work.
+pub fn checklist(sim: &Sim) -> Vec<(bool, String)> {
+    use sim_core::walls::WallKind;
+    let re = &sim.reactor;
+    let mut out: Vec<(bool, String)> = Vec::new(); // (serious, text)
+    let bodies = sim.bodies();
+    let mut fissile = 0;
+    let mut moderator = 0;
+    let mut fusion_fuel = 0;
+    for b in bodies.values() {
+        match (b.z, b.n) {
+            (92, 143) | (94, 145) | (92, 141) | (94, 147) => fissile += 1,
+            (1, 1) | (1, 2) | (2, 1) | (5, 6) if b.vel.length() > 0.0 || re.fields.iter().any(|f| f.contains(b.pos)) => fusion_fuel += 1,
+            _ => {}
+        }
+        if b.a() >= 1 && b.a() <= 12 && b.z >= 1 {
+            moderator += 1;
+        }
+    }
+    let s = &re.samples;
+    let k = s.len().min(8);
+    let avg = |f: &dyn Fn(&sim_core::reactor::Sample) -> f64| if k == 0 { 0.0 } else { s.iter().rev().take(k).map(f).sum::<f64>() / k as f64 };
+    let released = avg(&|s| s.released_w);
+    let elec = avg(&|s| s.electric_w());
+    let heat_in = avg(&|s| s.heater_w);
+    let beam = avg(&|s| s.beam_w);
+    let fusion = avg(&|s| s.fusion_w);
+    let walls = &sim.walls.segs;
+    let sinks = walls.iter().any(|w| w.kind.conducts()) || !re.converters.is_empty();
+    let makers = walls.iter().any(|w| matches!(w.kind, WallKind::Generator | WallKind::Cell)) || !re.converters.is_empty();
+    // Fission.
+    if fissile > 0 {
+        if moderator == 0 && sim.cfg.matter {
+            out.push((false, "Fuel but no moderator (H, D, Be, C): fission neutrons stay fast, and only a dense, reflected lump of fuel goes critical.".into()));
+        }
+        if re.rods.is_empty() && fissile >= 8 {
+            out.push((true, "Fissile fuel and no control rods: nothing can shut it down. Add rod channels (5).".into()));
+        }
+        if !re.rods.is_empty() && re.sources.is_empty() && avg(&|s| s.neutrons as f64) < 1.0 {
+            out.push((false, "No neutron source: a shut-down core has no neutrons to restart from. Add an Am-Be source (7).".into()));
+        }
+    }
+    // Fusion.
+    if fusion_fuel > 0 || fusion > 0.0 {
+        if re.fields.is_empty() && !sim.cfg.matter && re.spawners.iter().all(|s| !s.beam) {
+            out.push((true, "Fusion fuel in vacuum with nothing to hold it: add a magnetic field (M), a circle with B rising to the rim holds best.".into()));
+        }
+        if !re.fields.is_empty() {
+            let p = sim_core::power::plasma(sim);
+            if let Some((name, best)) = p.fuel_name() {
+                if p.ions > 0 && p.t_kev < 0.3 * best {
+                    out.push((true, format!("The plasma is cold ({:.1} keV; {name} burns best near {best:.0} keV): add a heater (H) or raise its target.", p.t_kev)));
+                }
+            }
+            if re.spawners.is_empty() {
+                out.push((false, "No fuel feed: the plasma burns down. A spawner with \"keep\" (Build: Spawner, or the Fusion core part) tops it up.".into()));
+            }
+        }
+        if fusion > 0.0 && re.drains.is_empty() && re.converters.is_empty() {
+            out.push((false, "Fusion ash (He-4) and spent fuel stay in: add direct converters (they collect what they slow) or a drain that keeps the fuel.".into()));
+        }
+        if heat_in + beam > 0.0 && fusion < heat_in + beam {
+            out.push((false, format!("Q {:.2}: the plasma gives back less fusion power than the heating and beams put in.", fusion / (heat_in + beam))));
+        }
+    }
+    // Power.
+    if released > 0.0 && !sinks {
+        out.push((false, "Energy is released but has nowhere to go: conductor or generator walls take heat out (and a coolant loop moves it).".into()));
+    }
+    if released > 0.0 && !makers {
+        out.push((false, "Nothing makes electricity: add generator walls (heat), direct converters (charged products) or cells (light).".into()));
+    }
+    if makers && (heat_in + beam) > 0.0 && elec < heat_in / sim_core::power::HEATER_EFFICIENCY + beam / sim_core::power::BEAM_EFFICIENCY {
+        out.push((false, "Net electricity is negative: the heaters and beams draw more than the plant makes.".into()));
+    }
+    let photons = avg(&|s| s.photon_w);
+    if photons > 0.0 && avg(&|s| s.escaped_w) > 0.5 * photons {
+        out.push((false, "Most gamma rays leave the world: thicker walls, a scintillator or a lead shield would catch them.".into()));
+    }
+    if walls.iter().any(|w| w.kind == WallKind::Cell) && sim.nuclear.time > 10.0 && sim.reactor.power.pv + sim.reactor.power.betavoltaic <= 0.0 {
+        out.push((false, "The cells have caught nothing yet: they need light (a scintillator round a gamma source), or electrons and light ions hitting them.".into()));
+    }
+    out
+}
+
+/// The checklist, if it has anything to say (Reactions tab).
+pub fn checklist_section(ui: &mut Gui, sim: &Sim) {
+    let items = checklist(sim);
+    if items.is_empty() {
+        return;
+    }
+    ui.heading("Design checklist");
+    for (serious, text) in items {
+        ui.label_sized(&format!("•  {text}"), ui.size - 2.0, if serious { col::WARN } else { col::DIM });
     }
 }

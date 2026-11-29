@@ -10,7 +10,7 @@ use sim_core::reactions;
 use sim_core::reactor::{SAMPLE_DT, Sample};
 use sim_core::reactor::DrainFilter;
 use sim_core::render::ViewMode;
-use sim_core::walls::WallKind;
+use sim_core::walls::{WallKind, WallSpec};
 use sim_core::sim::{Config, Sim};
 
 pub const PANEL_W: f32 = 420.0;
@@ -95,7 +95,7 @@ pub struct PanelState {
 
 impl Default for PanelState {
     fn default() -> Self {
-        Self { tab: Tab::Build, filter: 0, search: String::new(), shown: Vec::new(), cache_key: (usize::MAX, String::new()), seen: 0, seed_text: String::new(), series: [true, true, true, false, false, true, false, false], open: Default::default(), spawner_open: Default::default(), add_text: Default::default(), rule: Default::default(), chart: Default::default() }
+        Self { tab: Tab::Build, filter: 0, search: String::new(), shown: Vec::new(), cache_key: (usize::MAX, String::new()), seen: 0, seed_text: String::new(), series: [true, true, true, false, false, true, false, false, true, false], open: Default::default(), spawner_open: Default::default(), add_text: Default::default(), rule: Default::default(), chart: Default::default() }
     }
 }
 
@@ -338,10 +338,11 @@ fn compact(n: u64) -> String {
 
 fn build_tab(ui: &mut Gui, sim: &mut Sim, g: &mut Game, ps: &mut PanelState) {
     ui.heading("Tools  [1-9]");
-    let groups: [(&str, &[(Tool, &str)]); 4] = [
+    let groups: [(&str, &[(Tool, &str)]); 5] = [
         ("Matter", &[(Tool::Nucleus, "Nucleus  1"), (Tool::Fill, "Fill area  4"), (Tool::Erase, "Erase  2"), (Tool::Electron, "Electron"), (Tool::Positron, "Positron"), (Tool::Spawner, "Spawner  8")]),
         ("Structure", &[(Tool::Wall, "Wall  3"), (Tool::EraseWall, "Erase wall"), (Tool::Pump, "Pump"), (Tool::Drain, "Drain  9"), (Tool::Field, "E/B field  M"), (Tool::Force, "Push / pull  F")]),
         ("Fission reactor", &[(Tool::Rod, "Control rod  5"), (Tool::FuelChannel, "Fuel channel  6"), (Tool::Source, "n source  7")]),
+        ("Fusion and power", &[(Tool::Heater, "Heater  H"), (Tool::Converter, "Converter"), (Tool::Select, "Parts library##pl")]),
         ("Measure and edit", &[(Tool::Inspect, "Inspect  I"), (Tool::Detector, "Detector  K"), (Tool::Select, "Select  S")]),
     ];
     for (title, tools) in groups {
@@ -352,6 +353,8 @@ fn build_tab(ui: &mut Gui, sim: &mut Sim, g: &mut Game, ps: &mut PanelState) {
             g.tool = tools[k].0;
         }
     }
+
+    ui.note("Ready-made parts (fusion core, converters, blanket, nuclear battery...) and your saved blueprints: Select tool (S), Parts library. Change anything already built: Inspect (I), click it.");
 
     // ---- What the tool does, and its settings ----
     let name = TOOL_NAMES.iter().find(|t| t.0 == g.tool).map_or("Tool", |t| t.1);
@@ -367,7 +370,9 @@ fn build_tab(ui: &mut Gui, sim: &mut Sim, g: &mut Game, ps: &mut PanelState) {
         Tool::Source => "Click to add an Am-Be startup neutron source (as many as you like).",
         Tool::Fill => "Drag a rectangle to fill it with the nuclide below: moderator, fuel salt, propellant, a target.",
         Tool::Spawner => "Click to place, or drag to aim. Choose what it fires below; once placed, every spawner can be adjusted on the Controls tab.",
-        Tool::Inspect => "Click a nucleus: its properties, the reaction or decay that made it and what it becomes (Measure tab).",
+        Tool::Inspect => "Click a nucleus: its properties, the reaction or decay that made it and what it becomes (Measure tab). Click any part (spawner, field, wall, heater, drain...) to change it where it is: its settings open beside it, drag its corners to resize it, its middle to move it.",
+        Tool::Heater => "Drag a rectangle: heats the ions in it towards a temperature (radio-frequency or neutral-beam heating). Its power counts against the plant: Q = fusion power ÷ heating power.",
+        Tool::Converter => "Drag a rectangle: a direct energy converter. Charged particles crossing it are slowed by retarding grids and ~70 % of their energy becomes electricity; what it has slowed is collected. Put it where fusion products and spent beam leave the plasma.",
         Tool::Detector => "Drag a box (counts what enters it or is made in it) or a line (counts what crosses it). Readings and spectra on the Measure tab.",
         Tool::Field => "Drag a rectangle: a region of electric and/or magnetic field that steers charged particles (beams, plasma traps, mass separation). Adjust it later on the Controls tab.",
         Tool::Drain => "Drag a rectangle: matter entering it is removed and measured (exhaust nozzle, beam dump, drain tank, off-gas).",
@@ -406,31 +411,8 @@ fn build_tab(ui: &mut Gui, sim: &mut Sim, g: &mut Game, ps: &mut PanelState) {
             if g.wall_shape == crate::draw::Shape::Circle {
                 ui.stepper("Sides", &mut g.circle_sides, 3, 96);
             }
-            ui.note("Material");
-            let names: Vec<&str> = WallKind::ALL.iter().map(|k| k.name()).collect();
-            let mut k = WallKind::ALL.iter().position(|&w| w == g.wall.kind).unwrap_or(0);
-            if ui.segmented(&names, &mut k, 2) {
-                g.wall.kind = WallKind::ALL[k];
-                g.wall.reflect_neutrons = g.wall.kind.reflects_neutrons();
-            }
-            ui.note(match g.wall.kind {
-                WallKind::Insulator => "Thick wall: no heat passes.",
-                WallKind::Conductor => "Thin metal: takes heat from whatever touches one side and gives it to the other, and along connected conductors.",
-                WallKind::FreezePlug => "Frozen salt: conducts like metal and melts away above the melt temperature (Physics tab).",
-                WallKind::Filter => "Membrane that sorts what crosses it: what it stops bounces off. Insulating.",
-            });
-            if g.wall.kind == WallKind::Filter {
-                filter_options(ui, g);
-            } else {
-                ui.note("Free neutrons");
-                let mut k = g.wall.reflect_neutrons as usize;
-                if ui.segmented(&["Pass through (window)", "Bounce back (reflector)"], &mut k, 2) {
-                    g.wall.reflect_neutrons = k == 1;
-                }
-                if g.wall.reflect_neutrons != g.wall.kind.reflects_neutrons() {
-                    ui.note(if g.wall.reflect_neutrons { "Drawn with cyan edges." } else { "Drawn with a dashed cyan centre line." });
-                }
-            }
+            let loader_z = g.z;
+            wall_options(ui, &mut g.wall, loader_z, "new");
             thickness_slider(ui, g);
             ui.note("These apply to the walls you draw next; walls already drawn keep theirs (hover one to see them).");
         }
@@ -446,7 +428,25 @@ fn build_tab(ui: &mut Gui, sim: &mut Sim, g: &mut Game, ps: &mut PanelState) {
                 nuclide_picker(ui, sim, g);
             }
         }
+        Tool::Heater => {
+            ui.slider("Heat ions to", &mut g.heater_kev, 0.5, 1000.0, Scale::Log, 15.0, |v| format!("{v:.1} keV"));
+            ui.slider("How fast", &mut g.heater_rate, 0.05, 20.0, Scale::Log, 2.0, |v| format!("{v:.2} /s"));
+            ui.note("Best burn temperatures: D-T ~15 keV, D-D ~50, D-He3 ~60, p-B11 ~300.");
+        }
+        Tool::Converter => {
+            ui.slider("Efficiency", &mut g.conv_eff, 0.1, 0.95, Scale::Lin, 0.7, |v| format!("{:.0} %", v * 100.0));
+            ui.checkbox("Collect what it has slowed (removes ash)", &mut g.conv_collect);
+        }
         Tool::Field => {
+            use sim_core::field::FieldShape;
+            let names: Vec<&str> = FieldShape::ALL.iter().map(|s| s.name()).collect();
+            let mut i = FieldShape::ALL.iter().position(|&s| s == g.field_shape).unwrap_or(0);
+            if ui.segmented(&names, &mut i, 3) {
+                g.field_shape = FieldShape::ALL[i];
+            }
+            if g.field_shape == FieldShape::Ring {
+                ui.slider("Hole", &mut g.field_hole, 0.05, 0.95, Scale::Lin, 0.5, |v| format!("{:.0}% of the radius", v * 100.0));
+            }
             ui.slider("Magnetic: proton turn rate", &mut g.field_b, -10.0, 10.0, Scale::Lin, 2.0, |v| {
                 if v == 0.0 { "off".into() } else { format!("{:.2} rad/s {}", v.abs(), if v > 0.0 { "↺" } else { "↻" }) }
             });
@@ -457,7 +457,17 @@ fn build_tab(ui: &mut Gui, sim: &mut Sim, g: &mut Game, ps: &mut PanelState) {
                     g.field_dir = k;
                 }
             }
-            ui.note("B bends charges into circles (positive: protons turn anticlockwise); E pushes positive charges along it, negative ones against it. Neutrons ignore both.");
+            if g.field_b != 0.0 {
+                let mut edge = 1.0 + g.field_gradient;
+                let what = if g.field_shape == FieldShape::Rect { "B at the ends (mirror)" } else { "B at the rim (well)" };
+                if ui.slider(what, &mut edge, 0.2, 8.0, Scale::Log, 1.0, |v| format!("×{v:.2}")) {
+                    g.field_gradient = edge - 1.0;
+                }
+            }
+            ui.slider("Electric pull to the centre", &mut g.field_radial, -3000.0, 3000.0, Scale::Lin, 0.0, |v| {
+                if v == 0.0 { "off".into() } else if v > 0.0 { format!("{v:.0} px/s² in") } else { format!("{:.0} px/s² out", -v) }
+            });
+            ui.note("B bends charges into circles (positive: protons turn anticlockwise); E pushes positive charges along it, negative ones against it. Neutrons ignore both. A circle or ring whose B rises towards the rim is a magnetic well: charges that drift out are turned back. A pull to the centre is an electrostatic well (a fusor): ions oscillate through the middle and collide there.");
         }
         Tool::Drain => {
             let names: Vec<&str> = DrainFilter::ALL.iter().map(|f| f.name()).collect();
@@ -543,6 +553,7 @@ fn select_options(ui: &mut Gui, sim: &mut Sim, g: &mut Game) {
         _ => {}
     }
     ui.note("Keys: Ctrl+C copy, Ctrl+X cut, Ctrl+V paste, Ctrl+D duplicate, Del delete, Ctrl+A select all.");
+    parts_library(ui, sim, g);
     ui.note("Turn and mirror (the selection in place, or what you're placing)");
     let left = format!("Turn {:.0}° left  Q", g.snap.angle_step);
     let right = format!("Turn {:.0}° right  E", g.snap.angle_step);
@@ -565,8 +576,74 @@ fn select_options(ui: &mut Gui, sim: &mut Sim, g: &mut Game) {
     ui.note("Turns by other than 90° keep boxes (fields, drains, detector boxes, pumps) upright, and control rods always hang straight down. A mirror image of a magnetic field turns the other way, as it should. Pasted nuclei keep their velocity, turned with the rest. Esc drops a paste or puts a move back; Ctrl+Z undoes any of it.");
 }
 
+/// Ready-made parts and saved blueprints: click one to place it (like a
+/// paste: turn, mirror, Shift-click to stamp more).
+fn parts_library(ui: &mut Gui, sim: &mut Sim, g: &mut Game) {
+    use sim_core::blueprint;
+    ui.heading("Parts library");
+    ui.note("Walls of new kinds (generator, PV cell, scintillator) are under Wall (3).");
+    ui.note("Click a part to place it like a paste (R / Q / E turn, H mirror, Shift-click stamps more).");
+    let names: Vec<String> = blueprint::STOCK.iter().map(|p| format!("{}##stock", p.0)).collect();
+    let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+    let mut picked = None;
+    let grid_top = ui.alloc(0.0).y;
+    if let Some(k) = ui.button_grid(&refs, 2, None) {
+        picked = Some(k);
+    }
+    // Hover a stock part: what it is.
+    let rows = blueprint::STOCK.len().div_ceil(2);
+    let bw = (ui.w - 4.0) / 2.0;
+    for (k, p) in blueprint::STOCK.iter().enumerate() {
+        let r = Rect::new(ui.x() + (k % 2) as f32 * (bw + 4.0), grid_top + (k / 2) as f32 * 32.0, bw, 28.0);
+        ui.tip_if_hover(r, vec![p.0.to_string(), p.1.to_string()]);
+    }
+    let _ = rows;
+    if let Some(k) = picked {
+        let clip = blueprint::stock(k);
+        crate::select::place_part(sim, g, clip, blueprint::STOCK[k].0);
+    }
+    if g.sel.library.is_none() {
+        g.sel.library = Some(blueprint::list());
+    }
+    let saved = g.sel.library.clone().unwrap_or_default();
+    if !saved.is_empty() {
+        ui.note("Yours");
+        for name in &saved {
+            match ui.buttons(&[&format!("{name}##bp{name}"), &format!("Delete##bpx{name}")]) {
+                Some(0) => match blueprint::load(name) {
+                    Ok(clip) => crate::select::place_part(sim, g, clip, name),
+                    Err(e) => g.say(format!("Couldn't read {name}: {e}")),
+                },
+                Some(1) => {
+                    let _ = blueprint::delete(name);
+                    g.sel.library = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    ui.note("Save the selection as a part");
+    let resp = ui.text_field("Part name##bpname", &mut g.sel.part_name, "e.g. my heat exchanger");
+    let can = g.sel.region.is_some();
+    if (ui.button("Save the selection##bpsave") || resp.submitted) && !g.sel.part_name.trim().is_empty() {
+        if !can {
+            g.say("Select something first (drag a box with the Select tool)");
+        } else if let Some(r) = g.sel.region {
+            let (clip, _) = sim_core::selection::copy(sim, r, g.sel.kinds);
+            match blueprint::save(&g.sel.part_name, &clip, sim.point_nuclei) {
+                Ok(p) => g.say(format!("Saved {} ({}) to {}", g.sel.part_name.trim(), clip.summary(), p.display())),
+                Err(e) => g.say(format!("Couldn't save: {e}")),
+            }
+            g.sel.library = None;
+        }
+    }
+    ui.note(&format!("Parts are kept in {} and work in any scene.", blueprint::parts_dir().display()));
+}
+
 /// Tool names for the options heading.
-const TOOL_NAMES: [(Tool, &str); 18] = [
+const TOOL_NAMES: [(Tool, &str); 20] = [
+    (Tool::Heater, "Plasma heater"),
+    (Tool::Converter, "Direct energy converter"),
     (Tool::Select, "Select"),
     (Tool::Nucleus, "Nucleus"),
     (Tool::Electron, "Electron"),
@@ -657,12 +734,14 @@ fn thickness_slider(ui: &mut Gui, g: &mut Game) {
     }
 }
 
-/// What a new filter wall sorts by, and which way.
-fn filter_options(ui: &mut Gui, g: &mut Game) {
+/// What a filter wall sorts by, and which way. `key` keeps the widgets of
+/// different walls apart.
+fn filter_options(ui: &mut Gui, w: &mut WallSpec, loader_z: u32, key: &str) {
     use sim_core::walls::{FilterRule, describe_filter};
-    let w = &mut g.wall;
     let names: Vec<&str> = FilterRule::ALL.iter().map(|r| r.name()).collect();
     let mut k = FilterRule::ALL.iter().position(|&r| r == w.rule).unwrap_or(0);
+    let names: Vec<String> = names.iter().map(|n| format!("{n}##fr{key}")).collect();
+    let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
     if ui.segmented(&names, &mut k, 4) {
         let new = FilterRule::ALL[k];
         if new != w.rule {
@@ -682,28 +761,101 @@ fn filter_options(ui: &mut Gui, g: &mut Game) {
         FilterRule::Mass => ["Pass all but A ≥", "Pass only A ≥"],
     };
     let mut k = w.only as usize;
+    let senses: Vec<String> = senses.iter().map(|n| format!("{n}##fs{key}")).collect();
+    let senses: Vec<&str> = senses.iter().map(|s| s.as_str()).collect();
     if ui.segmented(&senses, &mut k, 2) {
         w.only = k == 1;
     }
     match w.rule {
         FilterRule::Element => {
-            ui.stepper("Element  Z (0 = neutrons)", &mut w.filter_z, 0, 118);
-            if ui.button(&format!("Use the loader's element ({})##filterz", nucdata::SYMBOLS.get(g.z as usize).copied().unwrap_or("n"))) {
-                g.wall.filter_z = g.z;
+            ui.stepper(&format!("Element  Z (0 = neutrons)##fz{key}"), &mut w.filter_z, 0, 118);
+            if ui.button(&format!("Use the loader's element ({})##filterz{key}", nucdata::SYMBOLS.get(loader_z as usize).copied().unwrap_or("n"))) {
+                w.filter_z = loader_z;
             }
         }
-        FilterRule::Charged => ui.note("Charged: protons, nuclei, electrons, positrons. Neutral: free neutrons (photons and neutrinos pass every wall)."),
+        FilterRule::Charged => ui.note("Charged: protons, nuclei, electrons, positrons. Neutral: free neutrons and photons (neutrinos pass every wall)."),
         FilterRule::Energy => {
-            ui.slider("Energy threshold", &mut w.threshold, 1e-9, 200.0, Scale::Log, 1.0, |v| sim_core::nuclear::format_energy(v as f64));
+            ui.slider(&format!("Energy threshold##ft{key}"), &mut w.threshold, 1e-9, 200.0, Scale::Log, 1.0, |v| sim_core::nuclear::format_energy(v as f64));
             ui.note("Kinetic energy of the whole particle or nucleus. Thermal neutrons ~25 meV, fission neutrons ~2 MeV, alphas ~5 MeV, fission fragments ~70-100 MeV. Hover a particle to see its energy.");
         }
         FilterRule::Mass => {
-            ui.stepper("Mass number  A", &mut w.filter_z, 1, 300);
+            ui.stepper(&format!("Mass number  A##fa{key}"), &mut w.filter_z, 1, 300);
             ui.note("Counts nuclei only (A = protons + neutrons). Free neutrons and protons are A = 1.");
         }
     }
-    let w = &g.wall;
     ui.label_col(&format!("This filter {}", describe_filter(w.rule, w.filter_z, w.threshold, w.only)), col::ACCENT);
+}
+
+/// A wall's material and its settings (new walls, or one being edited).
+pub fn wall_options(ui: &mut Gui, w: &mut WallSpec, loader_z: u32, key: &str) {
+    use sim_core::walls::Engine;
+    ui.note("Material");
+    let names: Vec<String> = WallKind::ALL.iter().map(|k| format!("{}##wk{key}", k.name())).collect();
+    let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+    let mut k = WallKind::ALL.iter().position(|&x| x == w.kind).unwrap_or(0);
+    if ui.segmented(&names, &mut k, 3) && WallKind::ALL[k] != w.kind {
+        w.kind = WallKind::ALL[k];
+        w.reflect_neutrons = w.kind.reflects_neutrons();
+        w.ev = w.kind.default_ev();
+    }
+    ui.note(match w.kind {
+        WallKind::Insulator => "Thick wall: no heat passes.",
+        WallKind::Conductor => "Thin metal: takes heat from whatever touches one side and gives it to the other, and along connected conductors.",
+        WallKind::FreezePlug => "Frozen salt: conducts like metal and melts away above the melt temperature (Physics tab).",
+        WallKind::Filter => "Membrane that sorts what crosses it: what it stops bounces off. Insulating.",
+        WallKind::Generator => "The hot side of a heat engine: draws heat from what touches it (and from connected conductors) and makes electricity, at most the Carnot share against a 300 K cold side. Line a coolant loop or the outside of a vessel with it.",
+        WallKind::Cell => "Semiconductor cell. Photovoltaic: light above the band gap makes electricity, light below it passes through. Betavoltaic: electrons, positrons and light ions that hit it are absorbed and some of their energy collected. Gamma rays mostly pass.",
+        WallKind::Scintillator => "Crystal that absorbs gamma rays, X-rays and light charged particles and gives out ~12 % of their energy as light of one colour. Pair it with a cell tuned to that light: a nuclear battery.",
+    });
+    match w.kind {
+        WallKind::Filter => filter_options(ui, w, loader_z, key),
+        WallKind::Generator => {
+            let names: Vec<String> = Engine::ALL.iter().map(|e| format!("{}##eng{key}", e.name())).collect();
+            let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+            let mut k = Engine::ALL.iter().position(|&e| e == w.engine).unwrap_or(0);
+            if ui.segmented(&names, &mut k, 2) {
+                w.engine = Engine::ALL[k];
+            }
+            ui.note(match w.engine {
+                Engine::Turbine => "Steam turbine: ~65 % of the Carnot efficiency, draws heat fast.",
+                Engine::Thermoelectric => "Thermoelectric couples (an RTG): ~15 % of Carnot, slow, no moving parts. Pairs with decay heat (Pu-238, Sr-90).",
+            });
+        }
+        WallKind::Cell => {
+            ui.slider(&format!("Band gap##gap{key}"), &mut w.ev, 0.3, 6.0, Scale::Log, sim_core::walls::SILICON_GAP, |v| {
+                format!("{v:.2} eV  (blind beyond {:.0} nm)", sim_core::photon::HC_EV_NM / v as f64)
+            });
+            let presets = [("Ge 0.67", 0.67), ("Si 1.12", 1.12), ("GaAs 1.42", 1.42), ("GaInP 1.9", 1.9), ("SiC 3.2", 3.2), ("Diamond 5.5", 5.5)];
+            let names: Vec<String> = presets.iter().map(|p| format!("{}##gp{key}", p.0)).collect();
+            let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+            if let Some(k) = ui.button_grid(&names, 3, None) {
+                w.ev = presets[k].1;
+            }
+            ui.note("Light just above the gap converts best (~75 % of the gap's worth per photon); far above it the excess is lost as heat. Betavoltaics: ~10-13 % of the particle energy.");
+        }
+        WallKind::Scintillator => {
+            ui.slider(&format!("Light it gives out##sl{key}"), &mut w.ev, 1.5, 4.5, Scale::Lin, sim_core::walls::NAI_LIGHT, |v| sim_core::photon::describe(v as f64 * 1e-6));
+            let presets = [("NaI 415 nm", 2.99), ("CsI 550 nm", 2.25), ("Plastic 425 nm", 2.92), ("BGO 480 nm", 2.58), ("LYSO 420 nm", 2.95), ("ZnS 450 nm", 2.76)];
+            let names: Vec<String> = presets.iter().map(|p| format!("{}##sp{key}", p.0)).collect();
+            let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+            if let Some(k) = ui.button_grid(&names, 3, None) {
+                w.ev = presets[k].1;
+            }
+        }
+        _ => {}
+    }
+    if w.kind != WallKind::Filter {
+        ui.note("Free neutrons");
+        let opts = [format!("Pass through (window)##nw{key}"), format!("Bounce back (reflector)##nr{key}")];
+        let opts: Vec<&str> = opts.iter().map(|s| s.as_str()).collect();
+        let mut k = w.reflect_neutrons as usize;
+        if ui.segmented(&opts, &mut k, 2) {
+            w.reflect_neutrons = k == 1;
+        }
+        if w.reflect_neutrons != w.kind.reflects_neutrons() {
+            ui.note(if w.reflect_neutrons { "Drawn with cyan edges." } else { "Drawn with a dashed cyan centre line." });
+        }
+    }
 }
 
 fn reactor_tab(ui: &mut Gui, sim: &mut Sim, ps: &mut PanelState, act: &mut Actions) {
@@ -801,6 +953,8 @@ fn reactor_tab(ui: &mut Gui, sim: &mut Sim, ps: &mut PanelState, act: &mut Actio
     ui.space(4.0);
     ui.note("Per second of sim time, last 2 s. Fusion: nuclei merge into something heavier than either. Breakup: nothing heavier comes out (knock-out, charge exchange, spallation).");
 
+    crate::tabs::power_section(ui, sim);
+    crate::tabs::checklist_section(ui, sim);
     plot(ui, sim, ps);
     if ui.button(&format!("Export graphs (CSV, {:.0} s recorded)", recorded as f32 * SAMPLE_DT)) {
         act.export_graphs = true;
@@ -915,7 +1069,7 @@ const POWER_COL: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
 const DECAY_COL: Color = Color { r: 1.0, g: 0.55, b: 0.75, a: 1.0 };
 
 /// Graph series: name, colour, value of a sample.
-const SERIES: [(&str, fn() -> Color, fn(&Sample) -> f32); 8] = [
+const SERIES: [(&str, fn() -> Color, fn(&Sample) -> f32); 10] = [
     ("fission", || kind_color(EventKind::Fission), |s| s.fission_rate),
     ("fusion", || kind_color(EventKind::Fusion), |s| s.fusion_rate),
     ("breakup", || kind_color(EventKind::Breakup), |s| s.breakup_rate),
@@ -924,6 +1078,8 @@ const SERIES: [(&str, fn() -> Color, fn(&Sample) -> f32); 8] = [
     ("neutrons", || NEUTRON_COL, |s| s.neutrons as f32),
     ("power", || POWER_COL, |s| s.net_w() as f32),
     ("decay heat", || DECAY_COL, |s| s.decay_w as f32),
+    ("electric", || col::GOOD, |s| s.electric_w() as f32),
+    ("heating", || col::WARN, |s| s.heater_w as f32),
 ];
 
 /// The last two minutes: each shown series on its own scale (its maximum
@@ -949,7 +1105,7 @@ fn plot(ui: &mut Gui, sim: &Sim, ps: &mut PanelState) {
         draw_rectangle(b.x, b.y, b.w, b.h, if hov { col::HOVER } else { col::WIDGET });
         let c = c();
         draw_rectangle(b.x + 5.0, b.y + 7.0, 8.0, 8.0, if on { c } else { Color::new(c.r, c.g, c.b, 0.25) });
-        let m = if *name == "power" || *name == "decay heat" { short_watts(maxes[k] as f64) } else if maxes[k] >= 10.0 { format!("{:.0}", maxes[k]) } else { format!("{:.1}", maxes[k]) };
+        let m = if matches!(*name, "power" | "decay heat" | "electric" | "heating") { short_watts(maxes[k] as f64) } else if maxes[k] >= 10.0 { format!("{:.0}", maxes[k]) } else { format!("{:.1}", maxes[k]) };
         let label = format!("{name} {m}");
         let (t, _) = ui.fit(&label, b.w - 20.0, 12.0);
         ui.text(&t, b.x + 17.0, b.y + 3.0, 12.0, if on { col::TEXT } else { col::FAINT });

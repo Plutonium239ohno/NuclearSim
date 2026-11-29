@@ -37,6 +37,10 @@ pub struct SelState {
     pub was_busy: bool,
     /// The game was running when selecting began: run again afterwards.
     pub resume: bool,
+    /// Saved blueprints (names), read when the library opens or changes.
+    pub library: Option<Vec<String>>,
+    /// Name for the next blueprint saved.
+    pub part_name: String,
 }
 
 impl SelState {
@@ -132,6 +136,21 @@ fn in_place(sim: &mut Sim, g: &mut Game, f: impl FnOnce(&mut Clip, Vec2) -> Vec2
         let at = f(&mut clip, c);
         g.sel.region = Some(selection::place(sim, &clip, at));
     }
+}
+
+/// Start placing `clip` (a blueprint) like a paste.
+pub fn place_part(sim: &mut Sim, g: &mut Game, clip: Clip, name: &str) {
+    if clip.is_empty() {
+        g.say(format!("{name} is empty"));
+        return;
+    }
+    if let Some(f) = g.sel.floating.take() {
+        if let Some((c, at)) = f.origin {
+            g.sel.region = Some(selection::place(sim, &c, at));
+        }
+    }
+    g.sel.clip = Some(clip);
+    op(sim, g, Op::Paste, Vec2::ZERO);
 }
 
 pub fn op(sim: &mut Sim, g: &mut Game, op: Op, mouse: Vec2) {

@@ -21,7 +21,7 @@ pub fn section(ui: &mut Gui, ps: &mut PanelState, key: &'static str, title: &str
 
 pub fn controls_tab(ui: &mut Gui, sim: &mut Sim, ps: &mut PanelState, act: &mut Actions) {
     let re = &sim.reactor;
-    let nothing = re.spawners.is_empty() && re.fields.is_empty() && re.rods.is_empty() && re.sites.is_empty() && re.sources.is_empty() && re.pumps.is_empty();
+    let nothing = re.spawners.is_empty() && re.fields.is_empty() && re.rods.is_empty() && re.sites.is_empty() && re.sources.is_empty() && re.pumps.is_empty() && re.heaters.is_empty() && re.converters.is_empty();
     if nothing {
         ui.note("Nothing to adjust yet. Whatever you build that can be turned up or down while it runs shows up here: spawners and beams (tool 8), E/B fields (M), control rods (5), fuel channels (6), neutron sources (7) and pumps. Automation is below.");
     }
@@ -38,6 +38,38 @@ pub fn controls_tab(ui: &mut Gui, sim: &mut Sim, ps: &mut PanelState, act: &mut 
         let badge = sim.reactor.fields.len().to_string();
         if section(ui, ps, "fields", "Fields", &badge, true) {
             fields(ui, sim);
+        }
+    }
+    if !sim.reactor.heaters.is_empty() {
+        let badge = sim.reactor.heaters.len().to_string();
+        if section(ui, ps, "heaters", "Plasma heaters", &badge, true) {
+            let mut remove = None;
+            for k in 0..sim.reactor.heaters.len() {
+                ui.label_col(&format!("H{}", k + 1), col::ACCENT);
+                heater_body(ui, &mut sim.reactor.heaters[k], k);
+                if ui.button(&format!("Remove H{}##hx{k}", k + 1)) {
+                    remove = Some(k);
+                }
+            }
+            if let Some(k) = remove {
+                sim.reactor.heaters.remove(k);
+            }
+        }
+    }
+    if !sim.reactor.converters.is_empty() {
+        let badge = sim.reactor.converters.len().to_string();
+        if section(ui, ps, "converters", "Direct converters", &badge, true) {
+            let mut remove = None;
+            for k in 0..sim.reactor.converters.len() {
+                ui.label_col(&format!("C{}", k + 1), col::ACCENT);
+                converter_body(ui, &mut sim.reactor.converters[k], k);
+                if ui.button(&format!("Remove C{}##cx{k}", k + 1)) {
+                    remove = Some(k);
+                }
+            }
+            if let Some(k) = remove {
+                sim.reactor.converters.remove(k);
+            }
         }
     }
     if !sim.reactor.rods.is_empty() {
@@ -116,7 +148,6 @@ fn spawners(ui: &mut Gui, sim: &mut Sim, ps: &mut PanelState) {
     let mut mirror = None;
     for k in 0..n {
         let sp = &mut sim.reactor.spawners[k];
-        let a = sp.a();
         let e = sp.energy_per_nucleon(&cfg);
         let (title, badge) = if sp.keep > 0 {
             (format!("S{}  {} feed", k + 1, nuclide_name(sp.z, sp.n)), format!("keeps {}", sp.keep))
@@ -129,108 +160,10 @@ fn spawners(ui: &mut Gui, sim: &mut Sim, ps: &mut PanelState) {
         if !ui.subsection(&format!("{title}##spw{k}"), &badge, open) {
             continue;
         }
-        if sp.keep > 0 {
-            let mut keep = sp.keep as f32;
-            if ui.slider(&format!("Keep in the salt##keep{k}"), &mut keep, 1.0, 40.0, Scale::Lin, 24.0, |v| format!("{:.0}", v.round())) {
-                sp.keep = keep.round() as u32;
-            }
-            ui.note(&format!("{} added so far.", sp.spawned));
-        } else {
-            let mut mode = sp.beam as usize;
-            if ui.segmented(&[&format!("Feed##fm{k}"), &format!("Beam##bm{k}")], &mut mode, 2) {
-                sp.beam = mode == 1;
-            }
-            // What it fires: its nuclides, and a box to add another.
-            let mut list: Vec<(u32, u32, u8)> = if sp.is_mix() { sp.nuclides() } else { vec![(sp.z, sp.n, 1)] };
-            let mut random = sp.mix_random;
-            let typed = ui.text_field(&format!("Add##add{k}"), ps.add_text.entry(k).or_default(), "a nuclide: D, T, He-3, U-235...");
-            let cand = parse_nuclide(ps.add_text.get(&k).map(|s| s.as_str()).unwrap_or(""));
-            let mut changed = mix_editor(ui, &mut list, &mut random, cand, &format!("sp{k}"));
-            if typed.submitted {
-                if let Some((z, nn)) = cand {
-                    if let Some(m) = list.iter_mut().find(|m| (m.0, m.1) == (z, nn)) {
-                        m.2 = m.2.saturating_add(1).min(20);
-                    } else if list.len() < sim_core::reactor::MIX_MAX {
-                        list.push((z, nn, 1));
-                    }
-                    changed = true;
-                }
-            }
-            if changed {
-                if list.is_empty() {
-                    list.push((sp.z, sp.n, 1));
-                }
-                // A single nuclide replaced by another: fire the new one.
-                if list.len() == 1 && (list[0].0, list[0].1) != (sp.z, sp.n) && sp.beam {
-                    let dir = sp.vel.normalize_or(Vec2::X);
-                    sp.set_mix(&list);
-                    sp.set_energy(&cfg, dir, e);
-                } else {
-                    sp.set_mix(&list);
-                }
-                sp.mix_random = random;
-                ps.add_text.insert(k, String::new());
-            }
-            ui.slider(&format!("Rate##r{k}"), &mut sp.rate, 0.0, 30.0, Scale::Log, 2.0, |v| format!("{v:.1}/s"));
-            let dir = sp.vel.normalize_or(Vec2::X);
-            let mut ang = (-dir.y).atan2(dir.x).to_degrees();
-            if sp.beam {
-                let top = max_beam_energy(&cfg) as f32;
-                let mut ev = (e as f32).clamp(1e-3, top);
-                if ui.slider(&format!("Energy per nucleon##e{k}"), &mut ev, 1e-3, top, Scale::Log, 1.0, |v| format_energy(v as f64) + "/u") {
-                    sp.set_energy(&cfg, dir, ev as f64);
-                }
-                if ui.slider(&format!("Direction##a{k}"), &mut ang, -180.0, 180.0, Scale::Lin, 0.0, |v| format!("{v:.0}°")) {
-                    sp.set_energy(&cfg, Vec2::from_angle(-ang.to_radians()), e);
-                }
-                ui.slider(&format!("Width##w{k}"), &mut sp.width, 0.0, 300.0, Scale::Lin, 12.0, |v| format!("{v:.0} px"));
-                ui.slider(&format!("Energy spread##s{k}"), &mut sp.energy_spread, 0.0, 0.3, Scale::Lin, 0.0, |v| format!("±{:.0}%", v * 100.0));
-                let mut deg = sp.divergence.to_degrees();
-                if ui.slider(&format!("Divergence##d{k}"), &mut deg, 0.0, 15.0, Scale::Lin, 0.0, |v| format!("±{v:.1}°")) {
-                    sp.divergence = deg.to_radians();
-                }
-                ui.slider(&format!("Pulse every##p{k}"), &mut sp.pulse_period, 0.0, 10.0, Scale::Lin, 0.0, |v| if v <= 0.0 { "continuous".into() } else { format!("{v:.1} s") });
-                if sp.pulse_period > 0.0 {
-                    let top = sp.pulse_period.max(0.1);
-                    ui.slider(&format!("Pulse length##pl{k}"), &mut sp.pulse_len, 0.05, top, Scale::Lin, 0.5, |v| format!("{v:.2} s"));
-                }
-                if e as f32 >= top * 0.999 {
-                    ui.label_sized("At the sim's speed limit: higher energies can't be shown.", ui.size - 2.5, col::WARN);
-                }
-                // What collisions at this energy do.
-                let partner = sim.reactor.spawners.iter().enumerate().find(|(j, o)| *j != k && o.vel.normalize_or_zero().dot(dir) < -0.9);
-                let mut line = format!("{} total; {} in the centre of mass on the same nucleus at rest", format_energy(e * a as f64), format_energy(e * a as f64 * 0.5));
-                let mut e_lab = e;
-                if let Some((j, o)) = partner {
-                    let eo = o.energy_per_nucleon(&cfg);
-                    // Relative speed (non-relativistic): u = sqrt(E/m) per nucleon each way.
-                    e_lab = (e.sqrt() + eo.sqrt()).powi(2);
-                    let mu = (a * o.a()) as f64 / (a + o.a()) as f64;
-                    line = format!("{line}; head-on with S{}: {} ({}/u as beam on target)", j + 1, format_energy(mu * e_lab), format_energy(e_lab));
-                }
-                ui.note(&line);
-                let (what, c) = regime(e_lab);
-                ui.label_sized(&format!("Regime: {what}"), ui.size - 2.0, c);
-            } else {
-                let sp = &mut sim.reactor.spawners[k];
-                let mut speed = sp.vel.length();
-                let top = cfg.max_speed;
-                if ui.slider(&format!("Speed##v{k}"), &mut speed, 0.0, top, Scale::Lin, 0.0, |v| format!("{v:.0} px/s   {}", format_energy(energy_of(&cfg, v, a as f32)))) {
-                    sp.vel = dir * speed;
-                }
-                if ui.slider(&format!("Direction##fa{k}"), &mut ang, -180.0, 180.0, Scale::Lin, 0.0, |v| format!("{v:.0}°")) {
-                    sp.vel = Vec2::from_angle(-ang.to_radians()) * speed.max(1e-3);
-                }
-                ui.note("A feed: nuclei start at this velocity from a small disc. Beam mode sets an energy per nucleon, a width and pulses instead.");
-            }
-        }
-        let labels = [format!("Opposing beam##m{k}"), format!("Fire 10 now##b{k}"), format!("Remove##x{k}")];
-        let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
-        match ui.buttons(&refs) {
-            Some(0) => mirror = Some(k),
-            Some(1) => sim.reactor.spawners[k].burst += 10,
-            Some(2) => remove = Some(k),
-            _ => {}
+        match spawner_body(ui, sim, ps, k) {
+            Some(SpawnerAct::Mirror) => mirror = Some(k),
+            Some(SpawnerAct::Remove) => remove = Some(k),
+            None => {}
         }
         ui.space(4.0);
     }
@@ -245,34 +178,139 @@ fn spawners(ui: &mut Gui, sim: &mut Sim, ps: &mut PanelState) {
     }
 }
 
+
+/// What a spawner's buttons asked for.
+pub enum SpawnerAct {
+    Mirror,
+    Remove,
+}
+
+/// The settings of spawner `k` (Controls tab and the in-place editor).
+pub fn spawner_body(ui: &mut Gui, sim: &mut Sim, ps: &mut PanelState, k: usize) -> Option<SpawnerAct> {
+    let cfg = sim.cfg.clone();
+    let sp = &mut sim.reactor.spawners[k];
+    let a = sp.a();
+    let e = sp.energy_per_nucleon(&cfg);
+    if sp.keep > 0 {
+        let mut keep = sp.keep as f32;
+        if ui.slider(&format!("Keep in the salt##keep{k}"), &mut keep, 1.0, 40.0, Scale::Lin, 24.0, |v| format!("{:.0}", v.round())) {
+            sp.keep = keep.round() as u32;
+        }
+        ui.note(&format!("{} added so far.", sp.spawned));
+    } else {
+        let mut mode = sp.beam as usize;
+        if ui.segmented(&[&format!("Feed##fm{k}"), &format!("Beam##bm{k}")], &mut mode, 2) {
+            sp.beam = mode == 1;
+        }
+        // What it fires: its nuclides, and a box to add another.
+        let mut list: Vec<(u32, u32, u8)> = if sp.is_mix() { sp.nuclides() } else { vec![(sp.z, sp.n, 1)] };
+        let mut random = sp.mix_random;
+        let typed = ui.text_field(&format!("Add##add{k}"), ps.add_text.entry(k).or_default(), "a nuclide: D, T, He-3, U-235...");
+        let cand = parse_nuclide(ps.add_text.get(&k).map(|s| s.as_str()).unwrap_or(""));
+        let mut changed = mix_editor(ui, &mut list, &mut random, cand, &format!("sp{k}"));
+        if typed.submitted {
+            if let Some((z, nn)) = cand {
+                if let Some(m) = list.iter_mut().find(|m| (m.0, m.1) == (z, nn)) {
+                    m.2 = m.2.saturating_add(1).min(20);
+                } else if list.len() < sim_core::reactor::MIX_MAX {
+                    list.push((z, nn, 1));
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            if list.is_empty() {
+                list.push((sp.z, sp.n, 1));
+            }
+            // A single nuclide replaced by another: fire the new one.
+            if list.len() == 1 && (list[0].0, list[0].1) != (sp.z, sp.n) && sp.beam {
+                let dir = sp.vel.normalize_or(Vec2::X);
+                sp.set_mix(&list);
+                sp.set_energy(&cfg, dir, e);
+            } else {
+                sp.set_mix(&list);
+            }
+            sp.mix_random = random;
+            ps.add_text.insert(k, String::new());
+        }
+        ui.slider(&format!("Rate##r{k}"), &mut sp.rate, 0.0, 30.0, Scale::Log, 2.0, |v| format!("{v:.1}/s"));
+        let dir = sp.vel.normalize_or(Vec2::X);
+        let mut ang = (-dir.y).atan2(dir.x).to_degrees();
+        if sp.beam {
+            let top = max_beam_energy(&cfg) as f32;
+            let mut ev = (e as f32).clamp(1e-3, top);
+            if ui.slider(&format!("Energy per nucleon##e{k}"), &mut ev, 1e-3, top, Scale::Log, 1.0, |v| format_energy(v as f64) + "/u") {
+                sp.set_energy(&cfg, dir, ev as f64);
+            }
+            if ui.slider(&format!("Direction##a{k}"), &mut ang, -180.0, 180.0, Scale::Lin, 0.0, |v| format!("{v:.0}°")) {
+                sp.set_energy(&cfg, Vec2::from_angle(-ang.to_radians()), e);
+            }
+            ui.slider(&format!("Width##w{k}"), &mut sp.width, 0.0, 300.0, Scale::Lin, 12.0, |v| format!("{v:.0} px"));
+            ui.slider(&format!("Energy spread##s{k}"), &mut sp.energy_spread, 0.0, 0.3, Scale::Lin, 0.0, |v| format!("±{:.0}%", v * 100.0));
+            let mut deg = sp.divergence.to_degrees();
+            if ui.slider(&format!("Divergence##d{k}"), &mut deg, 0.0, 15.0, Scale::Lin, 0.0, |v| format!("±{v:.1}°")) {
+                sp.divergence = deg.to_radians();
+            }
+            ui.slider(&format!("Pulse every##p{k}"), &mut sp.pulse_period, 0.0, 10.0, Scale::Lin, 0.0, |v| if v <= 0.0 { "continuous".into() } else { format!("{v:.1} s") });
+            if sp.pulse_period > 0.0 {
+                let top = sp.pulse_period.max(0.1);
+                ui.slider(&format!("Pulse length##pl{k}"), &mut sp.pulse_len, 0.05, top, Scale::Lin, 0.5, |v| format!("{v:.2} s"));
+            }
+            if e as f32 >= top * 0.999 {
+                ui.label_sized("At the sim's speed limit: higher energies can't be shown.", ui.size - 2.5, col::WARN);
+            }
+            // What collisions at this energy do.
+            let partner = sim.reactor.spawners.iter().enumerate().find(|(j, o)| *j != k && o.vel.normalize_or_zero().dot(dir) < -0.9);
+            let mut line = format!("{} total; {} in the centre of mass on the same nucleus at rest", format_energy(e * a as f64), format_energy(e * a as f64 * 0.5));
+            let mut e_lab = e;
+            if let Some((j, o)) = partner {
+                let eo = o.energy_per_nucleon(&cfg);
+                // Relative speed (non-relativistic): u = sqrt(E/m) per nucleon each way.
+                e_lab = (e.sqrt() + eo.sqrt()).powi(2);
+                let mu = (a * o.a()) as f64 / (a + o.a()) as f64;
+                line = format!("{line}; head-on with S{}: {} ({}/u as beam on target)", j + 1, format_energy(mu * e_lab), format_energy(e_lab));
+            }
+            ui.note(&line);
+            let (what, c) = regime(e_lab);
+            ui.label_sized(&format!("Regime: {what}"), ui.size - 2.0, c);
+        } else {
+            let sp = &mut sim.reactor.spawners[k];
+            let mut speed = sp.vel.length();
+            let top = cfg.max_speed;
+            if ui.slider(&format!("Speed##v{k}"), &mut speed, 0.0, top, Scale::Lin, 0.0, |v| format!("{v:.0} px/s   {}", format_energy(energy_of(&cfg, v, a as f32)))) {
+                sp.vel = dir * speed;
+            }
+            if ui.slider(&format!("Direction##fa{k}"), &mut ang, -180.0, 180.0, Scale::Lin, 0.0, |v| format!("{v:.0}°")) {
+                sp.vel = Vec2::from_angle(-ang.to_radians()) * speed.max(1e-3);
+            }
+            ui.note("A feed: nuclei start at this velocity from a small disc. Beam mode sets an energy per nucleon, a width and pulses instead.");
+        }
+    }
+    let labels = [format!("Opposing beam##m{k}"), format!("Fire 10 now##b{k}"), format!("Remove##x{k}")];
+    let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+    match ui.buttons(&refs) {
+        Some(0) => return Some(SpawnerAct::Mirror),
+        Some(1) => sim.reactor.spawners[k].burst += 10,
+        Some(2) => return Some(SpawnerAct::Remove),
+        _ => {}
+    }
+    None
+}
+
 // ------------------------------------------------------------------ fields
 
 fn fields(ui: &mut Gui, sim: &mut Sim) {
     let mut remove = None;
-    for (k, f) in sim.reactor.fields.iter_mut().enumerate() {
-        let what = match (f.e.length() > 0.0, f.b != 0.0) {
+    for k in 0..sim.reactor.fields.len() {
+        let f = &mut sim.reactor.fields[k];
+        let what = match (f.e.length() > 0.0 || f.radial != 0.0, f.b != 0.0) {
             (true, true) => "E + B",
             (true, false) => "electric",
             (false, true) => "magnetic",
             _ => "off",
         };
-        ui.label_col(&format!("F{}  {what}   {:.0} × {:.0} px at ({:.0}, {:.0})", k + 1, f.rect.w, f.rect.h, f.rect.x, f.rect.y), col::ACCENT);
-        ui.slider(&format!("Magnetic: proton turn rate##b{k}"), &mut f.b, -10.0, 10.0, Scale::Lin, 0.0, |v| {
-            if v == 0.0 { "off".into() } else { format!("{:.2} rad/s {}", v.abs(), if v > 0.0 { "↺" } else { "↻" }) }
-        });
-        let mut e = f.e.length();
-        let mut ang = if e > 0.0 { (-f.e.y).atan2(f.e.x).to_degrees() } else { 0.0 };
-        let mut changed = ui.slider(&format!("Electric: push on a proton##e{k}"), &mut e, 0.0, 3000.0, Scale::Lin, 0.0, |v| if v == 0.0 { "off".into() } else { format!("{v:.0} px/s²") });
-        if e > 0.0 {
-            changed |= ui.slider(&format!("Electric direction##ea{k}"), &mut ang, -180.0, 180.0, Scale::Lin, 0.0, |v| format!("{v:.0}°"));
-        }
-        if changed {
-            f.e = Vec2::from_angle(-ang.to_radians()) * e;
-        }
-        ui.note(&f.describe());
-        if let Some(r) = f.proton_radius(200.0).filter(|_| f.b.abs() >= 0.05) {
-            ui.note(&format!("A proton at 200 px/s circles at {r:.0} px; a deuteron or alpha at the same speed at {:.0} px.", r * 2.0));
-        }
+        ui.label_col(&format!("F{}  {what}  {}   {:.0} × {:.0} px at ({:.0}, {:.0})", k + 1, f.shape.name().to_lowercase(), f.rect.w, f.rect.h, f.rect.x, f.rect.y), col::ACCENT);
+        field_body(ui, f, k);
         if ui.button(&format!("Remove F{}##fx{k}", k + 1)) {
             remove = Some(k);
         }
@@ -282,6 +320,64 @@ fn fields(ui: &mut Gui, sim: &mut Sim) {
         sim.reactor.fields.remove(k);
     }
     ui.note("Directions: 0° = right, counter-clockwise on screen. Right-click a slider to reset it.");
+}
+
+/// One field's settings (Controls tab and the in-place editor).
+pub fn field_body(ui: &mut Gui, f: &mut sim_core::field::Field, k: usize) {
+    use sim_core::field::FieldShape;
+    let names: Vec<String> = FieldShape::ALL.iter().map(|s| format!("{}##fsh{k}", s.name())).collect();
+    let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+    let mut i = FieldShape::ALL.iter().position(|&s| s == f.shape).unwrap_or(0);
+    if ui.segmented(&names, &mut i, 3) {
+        f.shape = FieldShape::ALL[i];
+    }
+    if f.shape == FieldShape::Ring {
+        ui.slider(&format!("Hole##fh{k}"), &mut f.hole, 0.05, 0.95, Scale::Lin, 0.5, |v| format!("{:.0}% of the radius", v * 100.0));
+    }
+    ui.slider(&format!("Magnetic: proton turn rate##b{k}"), &mut f.b, -10.0, 10.0, Scale::Lin, 0.0, |v| {
+        if v == 0.0 { "off".into() } else { format!("{:.2} rad/s {}", v.abs(), if v > 0.0 { "↺" } else { "↻" }) }
+    });
+    if f.b != 0.0 {
+        let mut edge = 1.0 + f.gradient;
+        let what = if f.shape == FieldShape::Rect { "at the ends (mirror)" } else { "at the rim (well)" };
+        if ui.slider(&format!("B {what}##fg{k}"), &mut edge, 0.2, 8.0, Scale::Log, 1.0, |v| format!("×{v:.2}")) {
+            f.gradient = edge - 1.0;
+        }
+    }
+    let mut e = f.e.length();
+    let mut ang = if e > 0.0 { (-f.e.y).atan2(f.e.x).to_degrees() } else { 0.0 };
+    let mut changed = ui.slider(&format!("Electric: push on a proton##e{k}"), &mut e, 0.0, 3000.0, Scale::Lin, 0.0, |v| if v == 0.0 { "off".into() } else { format!("{v:.0} px/s²") });
+    if e > 0.0 {
+        changed |= ui.slider(&format!("Electric direction##ea{k}"), &mut ang, -180.0, 180.0, Scale::Lin, 0.0, |v| format!("{v:.0}°"));
+    }
+    if changed {
+        f.e = Vec2::from_angle(-ang.to_radians()) * e;
+    }
+    ui.slider(&format!("Electric pull to the centre##er{k}"), &mut f.radial, -3000.0, 3000.0, Scale::Lin, 0.0, |v| {
+        if v == 0.0 { "off".into() } else if v > 0.0 { format!("{v:.0} px/s² in") } else { format!("{:.0} px/s² out", -v) }
+    });
+    ui.note(&f.describe());
+    if let Some(r) = f.proton_radius(200.0).filter(|_| f.b.abs() >= 0.05) {
+        ui.note(&format!("A proton at 200 px/s circles at {r:.0} px; a deuteron or alpha at the same speed at {:.0} px.", r * 2.0));
+    }
+}
+
+/// One heater's settings.
+pub fn heater_body(ui: &mut Gui, h: &mut sim_core::power::Heater, k: usize) {
+    ui.checkbox(&format!("On##ho{k}"), &mut h.on);
+    ui.slider(&format!("Heat ions to##ht{k}"), &mut h.target_kev, 0.5, 1000.0, Scale::Log, 15.0, |v| format!("{v:.1} keV  ({})", sim_core::thermal::format_kelvin(v as f64 * 1.16e7)));
+    ui.slider(&format!("How fast##hr{k}"), &mut h.rate, 0.05, 20.0, Scale::Log, 2.0, |v| format!("{v:.2} /s"));
+    ui.note(&format!("Putting {} into the plasma, drawing {} from the grid ({:.0} % wall-plug).", sim_core::control::watts(h.power_w), sim_core::control::watts(h.power_w / sim_core::power::HEATER_EFFICIENCY), sim_core::power::HEATER_EFFICIENCY * 100.0));
+    ui.note("Best burn temperatures: D-T ~15 keV, D-D ~50, D-He3 ~60, p-B11 ~300. Hotter ions fuse more but escape a field faster.");
+}
+
+/// One direct converter's settings.
+pub fn converter_body(ui: &mut Gui, c: &mut sim_core::power::Converter, k: usize) {
+    ui.slider(&format!("Efficiency##ce{k}"), &mut c.efficiency, 0.1, 0.95, Scale::Lin, 0.7, |v| format!("{:.0} %", v * 100.0));
+    ui.slider(&format!("Slowing##cr{k}"), &mut c.rate, 0.5, 30.0, Scale::Log, 6.0, |v| format!("{v:.1} /s"));
+    ui.slider(&format!("Collect below##cc{k}"), &mut c.cutoff, 0.001, 1.0, Scale::Log, 0.02, |v| format!("{}/u", sim_core::nuclear::format_energy(v as f64)));
+    ui.checkbox(&format!("Collect what it has slowed (removes ash)##ck{k}"), &mut c.collect);
+    ui.note(&format!("Making {}. Charged particles only: fusion alphas and protons, spent beam. Neutrons pass.", sim_core::control::watts(c.power_w)));
 }
 
 // -------------------------------------------------------------------- rods

@@ -69,6 +69,8 @@ pub enum Tool {
     Select,
     Heater,
     Converter,
+    /// The parts library: ready-made parts and saved blueprints.
+    Parts,
 }
 
 const TOOL_KEYS: [(KeyCode, Tool); 9] = [
@@ -588,7 +590,7 @@ async fn main() {
             sim.reactor.spawners.push(b);
         }
         Ok("detector") => g.tool = Tool::Detector,
-        Ok("library") => g.tool = Tool::Select,
+        Ok("library") => g.tool = Tool::Parts,
         Ok("select") => {
             // Select the left half, turn it a quarter, and paste a mirrored
             // copy of it to the right (screenshots).
@@ -721,7 +723,7 @@ async fn main() {
         let lmb_pressed = !blocked && is_mouse_button_pressed(MouseButton::Left);
         let lmb_down = !blocked && is_mouse_button_down(MouseButton::Left);
         // Anything the left button does to the scene can be undone.
-        if lmb_pressed && !matches!(g.tool, Tool::Force | Tool::Inspect | Tool::Select) {
+        if lmb_pressed && !matches!(g.tool, Tool::Force | Tool::Inspect | Tool::Select | Tool::Parts) {
             snapshot(&sim, &mut g);
         }
         match g.tool {
@@ -987,7 +989,7 @@ async fn main() {
                     sim.walls.erase_near(mouse, g.brush_radius / world_scale);
                 }
             }
-            Tool::Force => {} // below
+            Tool::Force | Tool::Parts => {} // (below; parts are placed like a paste)
             Tool::Select => {
                 let released = is_mouse_button_released(MouseButton::Left);
                 select::mouse(&mut sim, &mut g, mouse, lmb_pressed, released, shift);

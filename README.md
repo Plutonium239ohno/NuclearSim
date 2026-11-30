@@ -17,7 +17,9 @@ for details.
 
 ## Tabs
 
-- **Build** — tools: walls (freehand, line, rectangle, circle, polygon;
+- **Build** — tools in four groups (Matter, Structure, Reactor, Edit &
+  measure): pick a group, then a tool; hover a tool for its key. Below it
+  come its settings, with the full explanation under "How to use". Tools: walls (freehand, line, rectangle, circle, polygon;
   grid and angle snapping), nuclei, fill, spawners (feeds, or beams with an energy
   per nucleon, width, energy spread, divergence and pulses), pumps, drains,
   electric/magnetic field regions, control rods, fuel channels, neutron
@@ -34,10 +36,10 @@ for details.
   heat engines, Carnot-limited), **photovoltaic/betavoltaic cells** (a band
   gap you set) and **scintillators** (gamma rays → light). **Heaters** heat
   a plasma's ions to a set temperature; **direct converters** bank the
-  energy of charged products. The **Parts library** (Select tool) places
+  energy of charged products. The **Parts** tool places
   ready-made parts (fusion core, converter frame, lithium blanket, nuclear
   battery, rod bank, fuel lattice) and the blueprints you save from a
-  selection. With **Inspect**, click any part to change it where it is:
+  selection (Select, Save as part). With **Inspect**, click any part to change it where it is:
   its settings open beside it; drag its corners to resize it, its middle
   to move it.
 - **Controls** — everything you can adjust while it runs, in collapsible
@@ -67,7 +69,8 @@ for details.
 - **Isotopes** — the chart of nuclides with what's in the scene lit up;
   click a square to choose it.
 - **View**, **Scenes**, **Physics**, **Log** — colouring and overlays,
-  scenarios and saved scenes, the physics settings, the event log.
+  scenarios and saved scenes, the physics settings (including the world
+  edges: solid, or void so whatever leaves is gone), the event log.
 
 ## Keys
 

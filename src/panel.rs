@@ -91,11 +91,16 @@ pub struct PanelState {
     pub add_text: std::collections::HashMap<usize, String>,
     pub rule: crate::controls::RuleBuilder,
     pub chart: crate::tabs::Chart,
+    /// Build tab: the tool category shown, the tool it was chosen for, and
+    /// the last tool used in each category.
+    cat: usize,
+    cat_tool: Option<Tool>,
+    cat_last: [Option<Tool>; TOOL_GROUPS.len()],
 }
 
 impl Default for PanelState {
     fn default() -> Self {
-        Self { tab: Tab::Build, filter: 0, search: String::new(), shown: Vec::new(), cache_key: (usize::MAX, String::new()), seen: 0, seed_text: String::new(), series: [true, true, true, false, false, true, false, false, true, false], open: Default::default(), spawner_open: Default::default(), add_text: Default::default(), rule: Default::default(), chart: Default::default() }
+        Self { tab: Tab::Build, filter: 0, search: String::new(), shown: Vec::new(), cache_key: (usize::MAX, String::new()), seen: 0, seed_text: String::new(), series: [true, true, true, false, false, true, false, false, true, false], open: Default::default(), spawner_open: Default::default(), add_text: Default::default(), rule: Default::default(), chart: Default::default(), cat: 0, cat_tool: None, cat_last: [None; TOOL_GROUPS.len()] }
     }
 }
 
@@ -336,50 +341,137 @@ fn compact(n: u64) -> String {
 
 // ---------------------------------------------------------------- tabs
 
-fn build_tab(ui: &mut Gui, sim: &mut Sim, g: &mut Game, ps: &mut PanelState) {
-    ui.heading("Tools  [1-9]");
-    let groups: [(&str, &[(Tool, &str)]); 5] = [
-        ("Matter", &[(Tool::Nucleus, "Nucleus  1"), (Tool::Fill, "Fill area  4"), (Tool::Erase, "Erase  2"), (Tool::Electron, "Electron"), (Tool::Positron, "Positron"), (Tool::Spawner, "Spawner  8")]),
-        ("Structure", &[(Tool::Wall, "Wall  3"), (Tool::EraseWall, "Erase wall"), (Tool::Pump, "Pump"), (Tool::Drain, "Drain  9"), (Tool::Field, "E/B field  M"), (Tool::Force, "Push / pull  F")]),
-        ("Fission reactor", &[(Tool::Rod, "Control rod  5"), (Tool::FuelChannel, "Fuel channel  6"), (Tool::Source, "n source  7")]),
-        ("Fusion and power", &[(Tool::Heater, "Heater  H"), (Tool::Converter, "Converter"), (Tool::Select, "Parts library##pl")]),
-        ("Measure and edit", &[(Tool::Inspect, "Inspect  I"), (Tool::Detector, "Detector  K"), (Tool::Select, "Select  S")]),
-    ];
-    for (title, tools) in groups {
-        ui.note(title);
-        let names: Vec<&str> = tools.iter().map(|t| t.1).collect();
-        let on = tools.iter().position(|t| t.0 == g.tool);
-        if let Some(k) = ui.button_grid(&names, 3, on) {
-            g.tool = tools[k].0;
-        }
+/// The Build tab's tool categories.
+pub const TOOL_GROUPS: [(&str, &[Tool]); 4] = [
+    ("Matter", &[Tool::Nucleus, Tool::Fill, Tool::Spawner, Tool::Electron, Tool::Positron, Tool::Erase]),
+    ("Structure", &[Tool::Wall, Tool::EraseWall, Tool::Field, Tool::Pump, Tool::Drain, Tool::Force]),
+    ("Reactor", &[Tool::Rod, Tool::FuelChannel, Tool::Source, Tool::Heater, Tool::Converter]),
+    ("Edit & measure", &[Tool::Select, Tool::Parts, Tool::Inspect, Tool::Detector]),
+];
+
+fn tool_group(t: Tool) -> usize {
+    TOOL_GROUPS.iter().position(|g| g.1.contains(&t)).unwrap_or(0)
+}
+
+/// The key that picks a tool, if it has one.
+fn tool_key(t: Tool) -> Option<&'static str> {
+    Some(match t {
+        Tool::Nucleus => "1",
+        Tool::Erase => "2",
+        Tool::Wall => "3",
+        Tool::Fill => "4",
+        Tool::Rod => "5",
+        Tool::FuelChannel => "6",
+        Tool::Source => "7",
+        Tool::Spawner => "8",
+        Tool::Drain => "9",
+        Tool::Field => "M",
+        Tool::Force => "F",
+        Tool::Heater => "H",
+        Tool::Select => "S",
+        Tool::Inspect => "I",
+        Tool::Detector => "K",
+        _ => return None,
+    })
+}
+
+/// Short button label.
+fn tool_label(t: Tool) -> &'static str {
+    match t {
+        Tool::Nucleus => "Nucleus",
+        Tool::Fill => "Fill area",
+        Tool::Spawner => "Spawner",
+        Tool::Electron => "Electron",
+        Tool::Positron => "Positron",
+        Tool::Erase => "Erase",
+        Tool::Wall => "Wall",
+        Tool::EraseWall => "Erase wall",
+        Tool::Field => "E/B field",
+        Tool::Pump => "Pump",
+        Tool::Drain => "Drain",
+        Tool::Force => "Push / pull",
+        Tool::Rod => "Control rod",
+        Tool::FuelChannel => "Fuel channel",
+        Tool::Source => "n source",
+        Tool::Heater => "Heater",
+        Tool::Converter => "Converter",
+        Tool::Select => "Select",
+        Tool::Parts => "Parts",
+        Tool::Inspect => "Inspect",
+        Tool::Detector => "Detector",
     }
+}
 
-    ui.note("Ready-made parts (fusion core, converters, blanket, nuclear battery...) and your saved blueprints: Select tool (S), Parts library. Change anything already built: Inspect (I), click it.");
-
-    // ---- What the tool does, and its settings ----
-    let name = TOOL_NAMES.iter().find(|t| t.0 == g.tool).map_or("Tool", |t| t.1);
-    ui.heading(name);
-    ui.note(match g.tool {
-        Tool::Nucleus => "Click: place the nuclide below at rest.  Drag: launch it (energy shown).",
-        Tool::Electron | Tool::Positron => "Click to place, drag to launch.",
-        Tool::Erase => "Hold to erase nuclei and any reactor part (rods, channels, sources, spawners, drains, pumps, fields, detectors).",
-        Tool::Wall => "Draw walls in the shape below.",
+/// What a tool does, in one line.
+fn tool_summary(t: Tool) -> &'static str {
+    match t {
+        Tool::Nucleus => "Click to place a nucleus at rest, drag to launch it.",
+        Tool::Fill => "Drag a rectangle to fill it with nuclei.",
+        Tool::Spawner => "Feeds nuclei in steadily, or fires a beam.",
+        Tool::Electron | Tool::Positron => "Click to place one at rest; drag to launch it (the drag sets its speed and direction).",
+        Tool::Erase => "Hold to erase nuclei and parts.",
+        Tool::Wall => "Draw walls: shape and material below.",
         Tool::EraseWall => "Hold to erase walls.",
-        Tool::Rod => "Drag down to lay a control-rod channel. The rods move together (Controls tab).",
-        Tool::FuelChannel => "Click to load the nuclide below and register a fuel channel the fuelling machine keeps loaded.",
-        Tool::Source => "Click to add an Am-Be startup neutron source (as many as you like).",
-        Tool::Fill => "Drag a rectangle to fill it with the nuclide below: moderator, fuel salt, propellant, a target.",
-        Tool::Spawner => "Click to place, or drag to aim. Choose what it fires below; once placed, every spawner can be adjusted on the Controls tab.",
-        Tool::Inspect => "Click a nucleus: its properties, the reaction or decay that made it and what it becomes (Measure tab). Click any part (spawner, field, wall, heater, drain...) to change it where it is: its settings open beside it, drag its corners to resize it, its middle to move it.",
-        Tool::Heater => "Drag a rectangle: heats the ions in it towards a temperature (radio-frequency or neutral-beam heating). Its power counts against the plant: Q = fusion power ÷ heating power.",
-        Tool::Converter => "Drag a rectangle: a direct energy converter. Charged particles crossing it are slowed by retarding grids and ~70 % of their energy becomes electricity; what it has slowed is collected. Put it where fusion products and spent beam leave the plasma.",
-        Tool::Detector => "Drag a box (counts what enters it or is made in it) or a line (counts what crosses it). Readings and spectra on the Measure tab.",
-        Tool::Field => "Drag a rectangle: a region of electric and/or magnetic field that steers charged particles (beams, plasma traps, mass separation). Adjust it later on the Controls tab.",
-        Tool::Drain => "Drag a rectangle: matter entering it is removed and measured (exhaust nozzle, beam dump, drain tank, off-gas).",
-        Tool::Pump => "Drag a rectangle along the flow: it pushes matter (not neutrons) that way. Loops make a molten-salt circuit.",
-        Tool::Force => "Hold the left button to pull matter towards the mouse, Shift to push it away. The right button does the same with any tool.",
-        Tool::Select => "Drag a box around something to select it; drag the selection to move it. Copy, cut, paste, turn and mirror with the buttons below or the keys.",
-    });
+        Tool::Field => "Drag a region of electric and/or magnetic field.",
+        Tool::Pump => "Drag along the flow: pushes matter that way.",
+        Tool::Drain => "Drag a box: removes and measures what enters.",
+        Tool::Force => "Hold to pull matter to the mouse, Shift to push.",
+        Tool::Rod => "Drag down to lay a control-rod channel.",
+        Tool::FuelChannel => "Click: a fuel channel the fuelling machine keeps loaded.",
+        Tool::Source => "Click: an Am-Be start-up neutron source.",
+        Tool::Heater => "Drag a box: heats the plasma's ions.",
+        Tool::Converter => "Drag a box: charged particles' energy becomes electricity.",
+        Tool::Select => "Drag a box to select: move, copy, turn, mirror, save as a part.",
+        Tool::Parts => "Ready-made parts and your saved blueprints: click one, then place it.",
+        Tool::Inspect => "Click a nucleus to see it, or a part to change it in place.",
+        Tool::Detector => "Drag a box or a line that counts what passes.",
+    }
+}
+
+fn build_tab(ui: &mut Gui, sim: &mut Sim, g: &mut Game, ps: &mut PanelState) {
+    // ---- Category, then its tools ----
+    // The category follows the tool (keys, a paste, Inspect...).
+    if ps.cat_tool != Some(g.tool) {
+        ps.cat = tool_group(g.tool);
+        ps.cat_tool = Some(g.tool);
+    }
+    ps.cat_last[tool_group(g.tool)] = Some(g.tool);
+    let cats: Vec<&str> = TOOL_GROUPS.iter().map(|c| c.0).collect();
+    let mut cat = ps.cat;
+    if ui.tabs(&cats, &mut cat) {
+        // A category opens on the tool last used in it.
+        ps.cat = cat;
+        g.tool = ps.cat_last[cat].unwrap_or(TOOL_GROUPS[cat].1[0]);
+        ps.cat_tool = Some(g.tool);
+    }
+    let tools = TOOL_GROUPS[ps.cat].1;
+    let labels: Vec<String> = tools.iter().map(|&t| format!("{}##tool", tool_label(t))).collect();
+    let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+    let on = tools.iter().position(|&t| t == g.tool);
+    let top = ui.alloc(0.0).y;
+    let x0 = ui.x();
+    let bw = (ui.w - 8.0) / 3.0;
+    if let Some(k) = ui.button_grid(&refs, 3, on) {
+        g.tool = tools[k];
+        ps.cat_tool = Some(g.tool);
+    }
+    for (k, &t) in tools.iter().enumerate() {
+        let r = Rect::new(x0 + (k % 3) as f32 * (bw + 4.0), top + (k / 3) as f32 * 32.0, bw, 28.0);
+        let head = match tool_key(t) {
+            Some(key) => format!("{}   (key {key})", tool_label(t)),
+            None => tool_label(t).to_string(),
+        };
+        ui.tip_if_hover(r, vec![head, tool_summary(t).to_string()]);
+    }
+    ui.space(2.0);
+
+    // ---- The tool: what it does, then its settings ----
+    let name = TOOL_NAMES.iter().find(|t| t.0 == g.tool).map_or("Tool", |t| t.1);
+    match tool_key(g.tool) {
+        Some(k) => ui.heading(&format!("{name}  [{k}]")),
+        None => ui.heading(name),
+    }
+    ui.note(tool_summary(g.tool));
     // What a placing tool places comes first.
     if g.tool == Tool::Spawner {
         let mut k = g.beam as usize;
@@ -496,6 +588,7 @@ fn build_tab(ui: &mut Gui, sim: &mut Sim, g: &mut Game, ps: &mut PanelState) {
             ui.slider("Spacing between nuclei", &mut g.fill_gap, 0.0, 40.0, Scale::Lin, 4.0, |v| format!("{v:.0} px"));
         }
         Tool::Select => select_options(ui, sim, g),
+        Tool::Parts => parts_library(ui, sim, g),
         _ => {}
     }
 
@@ -514,8 +607,38 @@ fn build_tab(ui: &mut Gui, sim: &mut Sim, g: &mut Game, ps: &mut PanelState) {
             ui.note("Hold Ctrl while dragging: walls, launches, spawner aim and detector lines snap to the angle step; rectangles become squares.");
         }
     }
-    ui.space(6.0);
-    ui.note("Right mouse: pull (Shift: push), strength and range set by the Push / pull tool.   Z: zoom window.   Hover anything for details.");
+    let open = ps.open.entry("howto").or_insert(false);
+    if ui.section("How to use", "", open) {
+        for para in tool_help(g.tool).split("\n\n") {
+            ui.note(para);
+        }
+        ui.note("Any tool: the right mouse button pulls matter to the mouse (Shift: pushes), as set under Push / pull. Z opens the zoom window. Change anything already built with Inspect (I): click it. Hover anything for details; hover a tool button for its key.");
+    }
+}
+
+fn tool_help(t: Tool) -> &'static str {
+    match t {
+        Tool::Nucleus => "Click: place the nuclide below at rest.  Drag: launch it (energy shown).",
+        Tool::Electron | Tool::Positron => "Click to place, drag to launch.",
+        Tool::Erase => "Hold to erase nuclei and any reactor part (rods, channels, sources, spawners, drains, pumps, fields, detectors).",
+        Tool::Wall => "Pick a shape, then a material and a thickness. Walls already drawn keep theirs: to change one, click it with Inspect (I) - \"make all connected walls like this\" redoes a whole shape.",
+        Tool::EraseWall => "Hold the left button over walls to remove them; the circle is the eraser.",
+        Tool::Rod => "Drag down to lay a control-rod channel. The rods move together (Controls tab).",
+        Tool::FuelChannel => "Click to load the nuclide below and register a fuel channel the fuelling machine keeps loaded.",
+        Tool::Source => "Click to add an Am-Be startup neutron source (as many as you like).",
+        Tool::Fill => "Drag a rectangle to fill it with the nuclide below: moderator, fuel salt, propellant, a target.",
+        Tool::Spawner => "Click to place, or drag to aim. Choose what it fires below; once placed, every spawner can be adjusted on the Controls tab.",
+        Tool::Inspect => "Click a nucleus: its properties, the reaction or decay that made it and what it becomes (Measure tab). Click any part (spawner, field, wall, heater, drain...) to change it where it is: its settings open beside it, drag its corners to resize it, its middle to move it.",
+        Tool::Heater => "Drag a rectangle: heats the ions in it towards a temperature (radio-frequency or neutral-beam heating). Its power counts against the plant: Q = fusion power ÷ heating power.",
+        Tool::Converter => "Drag a rectangle: a direct energy converter. Charged particles crossing it are slowed by retarding grids and ~70 % of their energy becomes electricity; what it has slowed is collected. Put it where fusion products and spent beam leave the plasma.",
+        Tool::Detector => "Drag a box (counts what enters it or is made in it) or a line (counts what crosses it). Readings and spectra on the Measure tab.",
+        Tool::Field => "Drag a rectangle: a region of electric and/or magnetic field that steers charged particles (beams, plasma traps, mass separation). Adjust it later on the Controls tab.",
+        Tool::Drain => "Drag a rectangle: matter entering it is removed and measured (exhaust nozzle, beam dump, drain tank, off-gas).",
+        Tool::Pump => "Drag a rectangle along the flow: it pushes matter (not neutrons) that way. Loops make a molten-salt circuit.",
+        Tool::Force => "Hold the left button to pull matter towards the mouse, Shift to push it away. The right button does the same with any tool.",
+        Tool::Select => "Drag a box around something to select it; drag the selection to move it. Copy, cut, paste, turn and mirror with the buttons or the keys. Esc drops a paste or puts a move back; Ctrl+Z undoes any of it.\n\nAlign to grid moves the selection so its corner sits on the grid, keeping its shape; with grid snap on (G), whatever you move or paste lands aligned. Snap every point puts each wall end and box corner on the grid: tidies up freehand walls.\n\nTurns by other than 90° keep boxes (fields, drains, detector boxes, pumps) upright, and control rods always hang straight down. A mirror image of a magnetic field turns the other way, as it should. Pasted nuclei keep their velocity, turned with the rest.",
+        Tool::Parts => "Click a part below, then click in the world to place it (R / Q / E turn it, H mirrors it, Shift-click stamps more, Esc drops it). To save your own, select something with Select (S) and use Save as part.",
+    }
 }
 
 /// The Select tool's options and buttons.
@@ -553,7 +676,6 @@ fn select_options(ui: &mut Gui, sim: &mut Sim, g: &mut Game) {
         _ => {}
     }
     ui.note("Keys: Ctrl+C copy, Ctrl+X cut, Ctrl+V paste, Ctrl+D duplicate, Del delete, Ctrl+A select all.");
-    parts_library(ui, sim, g);
     ui.note("Turn and mirror (the selection in place, or what you're placing)");
     let left = format!("Turn {:.0}° left  Q", g.snap.angle_step);
     let right = format!("Turn {:.0}° right  E", g.snap.angle_step);
@@ -572,17 +694,14 @@ fn select_options(ui: &mut Gui, sim: &mut Sim, g: &mut Game) {
         Some(1) => run(Op::SnapPoints, sim, g),
         _ => {}
     }
-    ui.note("Align moves it so its corner sits on the grid, keeping its shape; with grid snap on (G), whatever you move or paste lands aligned. Snap every point puts each wall end and box corner on the grid: tidies up freehand walls.");
-    ui.note("Turns by other than 90° keep boxes (fields, drains, detector boxes, pumps) upright, and control rods always hang straight down. A mirror image of a magnetic field turns the other way, as it should. Pasted nuclei keep their velocity, turned with the rest. Esc drops a paste or puts a move back; Ctrl+Z undoes any of it.");
+    save_part(ui, sim, g);
 }
 
 /// Ready-made parts and saved blueprints: click one to place it (like a
 /// paste: turn, mirror, Shift-click to stamp more).
 fn parts_library(ui: &mut Gui, sim: &mut Sim, g: &mut Game) {
     use sim_core::blueprint;
-    ui.heading("Parts library");
-    ui.note("Walls of new kinds (generator, PV cell, scintillator) are under Wall (3).");
-    ui.note("Click a part to place it like a paste (R / Q / E turn, H mirror, Shift-click stamps more).");
+    ui.note("Ready-made (hover one to see what it is)");
     let names: Vec<String> = blueprint::STOCK.iter().map(|p| format!("{}##stock", p.0)).collect();
     let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
     let mut picked = None;
@@ -621,8 +740,16 @@ fn parts_library(ui: &mut Gui, sim: &mut Sim, g: &mut Game) {
                 _ => {}
             }
         }
+    } else {
+        ui.note("Your own parts appear here: select something with Select (S), then Save as part.");
     }
-    ui.note("Save the selection as a part");
+    ui.note(&format!("Parts are kept in {} and work in any scene.", blueprint::parts_dir().display()));
+}
+
+/// The Select tool: save the selection as a part for the library.
+fn save_part(ui: &mut Gui, sim: &mut Sim, g: &mut Game) {
+    use sim_core::blueprint;
+    ui.heading("Save as part");
     let resp = ui.text_field("Part name##bpname", &mut g.sel.part_name, "e.g. my heat exchanger");
     let can = g.sel.region.is_some();
     if (ui.button("Save the selection##bpsave") || resp.submitted) && !g.sel.part_name.trim().is_empty() {
@@ -637,14 +764,15 @@ fn parts_library(ui: &mut Gui, sim: &mut Sim, g: &mut Game) {
             g.sel.library = None;
         }
     }
-    ui.note(&format!("Parts are kept in {} and work in any scene.", blueprint::parts_dir().display()));
+    ui.note("Saved parts are placed from the Parts tool (Edit & measure).");
 }
 
 /// Tool names for the options heading.
-const TOOL_NAMES: [(Tool, &str); 20] = [
+const TOOL_NAMES: [(Tool, &str); 21] = [
     (Tool::Heater, "Plasma heater"),
     (Tool::Converter, "Direct energy converter"),
     (Tool::Select, "Select"),
+    (Tool::Parts, "Parts library"),
     (Tool::Nucleus, "Nucleus"),
     (Tool::Electron, "Electron"),
     (Tool::Positron, "Positron"),
@@ -1315,6 +1443,20 @@ fn physics_tab(ui: &mut Gui, sim: &mut Sim, act: &mut Actions) {
     let d = sim_core::nuclear::game_config();
     let c = &mut sim.cfg;
     ui.note("Right-click any slider to reset it.");
+    ui.heading("World edges");
+    let mut k = c.void_edges as usize;
+    if ui.segmented(&["Solid", "Void"], &mut k, 2) {
+        c.void_edges = k == 1;
+    }
+    ui.note(if c.void_edges {
+        "Open edges (dashed red): whatever crosses one has left for good and is deleted, as if the world went on without end: neutrons and products escape instead of bouncing back in."
+    } else {
+        "The world's edges reflect everything, neutrons included (a perfect box)."
+    });
+    if c.void_edges && sim.edge_lost > 0 {
+        ui.note(&format!("{} particles have left through the edges.", sim.edge_lost));
+    }
+    let c = &mut sim.cfg;
     ui.heading("Time");
     ui.note("t here = x · t real ^ exponent   (x = 1, exponent = 1: real time)");
     ui.slider("x", &mut c.decay_scale, 0.01, 20.0, Scale::Log, d.decay_scale, |v| format!("{v:.2}"));
